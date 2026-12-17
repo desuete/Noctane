@@ -10,16 +10,24 @@ export interface EngineHandlers {
   /** The track reached its natural end. */
   onEnded: () => void;
   onError: (message: string) => void;
+  onQualityChanged?: () => void;
 }
 
 /**
  * One audio backend. The player store owns the queue; an engine only plays one track at a
- * time. `mpv` is the native engine; `html` is the browser audio element, used only when mpv
+ * time unless a native crossfade is in progress. `mpv` is the native engine; `html` is the browser audio element, used only when mpv
  * is unavailable.
  */
 export interface AudioEngine {
   readonly kind: "mpv" | "html";
   attach(handlers: EngineHandlers): void;
+  readonly crossfade?: {
+    seconds: () => number;
+    revision: () => number;
+    prepare: (track: PlayerTrack) => Promise<number | null>;
+    start: (commit: () => boolean) => Promise<boolean>;
+    cancel: () => void;
+  };
   /** Starts the track, replacing the current one. Rejects with a readable reason. */
   play(track: PlayerTrack, volume: number, requestStartedAt?: number): Promise<void>;
   pause(): Promise<void>;

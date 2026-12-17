@@ -28,7 +28,7 @@ vi.mock("@/hooks/useCatalogQuery", () => ({
 
 // Header-only focus: avoid unrelated track list virtualization/DOM behavior in jsdom.
 vi.mock("@/components/catalog/CatalogTrackList", () => ({
-  CatalogTrackList: () => null,
+  CatalogTrackList: ({ tracks }: Pick<AlbumDetail, "tracks">) => <div data-testid="tracks">{tracks.map((t) => t.artistName).join(", ")}</div>,
 }));
 
 import { useCatalogQuery } from "@/hooks/useCatalogQuery";
@@ -53,8 +53,8 @@ function makeAlbum(overrides: Partial<CatalogAlbum> = {}): CatalogAlbum {
   };
 }
 
-function mockDetail(album: CatalogAlbum) {
-  const detail: AlbumDetail = { album, tracks: [] };
+function mockDetail(album: CatalogAlbum, tracks: AlbumDetail["tracks"] = []) {
+  const detail: AlbumDetail = { album, tracks };
   vi.mocked(useCatalogQuery).mockReturnValue({
     data: detail,
     stale: false,
@@ -91,6 +91,18 @@ describe("CatalogAlbumView header artist credits", () => {
     // Exact segment order/text (including separators) present.
     const headerArtist = screen.getByRole("button", { name: "HUNCHO JACK" }).parentElement;
     expect(headerArtist?.textContent).toBe("HUNCHO JACK, Travis Scott & Quavo");
+  });
+
+  it("fills missing credits from the release and preserves individual track artists", () => {
+    const album = makeAlbum({ artistName: "Album artist" });
+    const track = {
+      ...album, artistName: null, artworkUrl: null, durationMs: 120000, albumRef: null, albumTitle: null,
+      explicit: false, licenseUrl: null, isrc: null, musicbrainzId: null, playback: { kind: "full" as const, reason: null },
+    };
+    mockDetail(album, [track, { ...track, artistName: "Guest artist" }]);
+    render(<CatalogAlbumView provider="youtubemusic" id={album.providerId} />);
+    expect(screen.getByTestId("tracks")).toHaveTextContent("Album artist, Guest artist");
+    expect(track.artistName).toBeNull();
   });
 
   it("uses legacy fallback when credits are absent without duplicate artist name", () => {

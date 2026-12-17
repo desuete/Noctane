@@ -26,7 +26,7 @@ impl Db {
     }
 }
 
-const SCHEMA_VERSION: i32 = 8;
+pub(crate) const SCHEMA_VERSION: i32 = 10;
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
@@ -327,6 +327,100 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
             ",
         )?;
     }
+    if version < 9 {
+        conn.execute_batch(
+            "
+            BEGIN;
+            ALTER TABLE audio_cache_entries RENAME TO audio_cache_entries_v8;
+            DROP INDEX IF EXISTS idx_audio_cache_entries_state;
+            DROP INDEX IF EXISTS idx_audio_cache_entries_last_accessed;
+            DROP INDEX IF EXISTS idx_audio_cache_entries_pinned_state;
+            CREATE TABLE audio_cache_entries (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider          TEXT NOT NULL,
+                provider_track_id TEXT NOT NULL,
+                canonical_id      TEXT,
+                file_path         TEXT NOT NULL,
+                file_size         INTEGER NOT NULL,
+                container         TEXT,
+                codec             TEXT,
+                bitrate_kbps      INTEGER,
+                duration_ms       INTEGER,
+                content_hash      TEXT,
+                state             TEXT NOT NULL,
+                failure_reason    TEXT,
+                created_at        INTEGER NOT NULL,
+                updated_at        INTEGER NOT NULL,
+                last_accessed_at  INTEGER,
+                last_verified_at  INTEGER,
+                pinned            INTEGER NOT NULL DEFAULT 0,
+                quality           TEXT NOT NULL DEFAULT 'legacy'
+                    CHECK (quality IN ('legacy', 'best_available', 'data_saver')),
+                UNIQUE(provider, provider_track_id, quality)
+            );
+            CREATE INDEX idx_audio_cache_entries_state ON audio_cache_entries(state);
+            CREATE INDEX idx_audio_cache_entries_last_accessed ON audio_cache_entries(last_accessed_at);
+            CREATE INDEX idx_audio_cache_entries_pinned_state ON audio_cache_entries(pinned, state);
+
+            INSERT INTO audio_cache_entries (
+                id, provider, provider_track_id, canonical_id, file_path, file_size, container,
+                codec, bitrate_kbps, duration_ms, content_hash, state, failure_reason, created_at,
+                updated_at, last_accessed_at, last_verified_at, pinned
+            )
+            SELECT id, provider, provider_track_id, canonical_id, file_path, file_size, container,
+                codec, bitrate_kbps, duration_ms, content_hash, state, failure_reason, created_at,
+                updated_at, last_accessed_at, last_verified_at, pinned
+            FROM audio_cache_entries_v8;
+            DROP TABLE audio_cache_entries_v8;
+            ALTER TABLE audio_ingest_jobs RENAME TO audio_ingest_jobs_v8;
+            DROP INDEX IF EXISTS idx_audio_ingest_jobs_state_priority_retry;
+            DROP INDEX IF EXISTS idx_audio_ingest_jobs_lease;
+            DROP INDEX IF EXISTS idx_audio_ingest_jobs_updated;
+            CREATE TABLE audio_ingest_jobs (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                provider          TEXT NOT NULL,
+                provider_track_id TEXT NOT NULL,
+                state             TEXT NOT NULL,
+                priority          INTEGER NOT NULL DEFAULT 0,
+                attempt_count     INTEGER NOT NULL DEFAULT 0,
+                next_retry_at     INTEGER,
+                lease_owner       TEXT,
+                lease_expires_at  INTEGER,
+                partial_path      TEXT,
+                failure_reason    TEXT,
+                created_at        INTEGER NOT NULL,
+                updated_at        INTEGER NOT NULL,
+                quality           TEXT NOT NULL DEFAULT 'legacy'
+                    CHECK (quality IN ('legacy', 'best_available', 'data_saver')),
+                UNIQUE(provider, provider_track_id, quality)
+            );
+            CREATE INDEX idx_audio_ingest_jobs_state_priority_retry
+                ON audio_ingest_jobs(state, priority, next_retry_at);
+            CREATE INDEX idx_audio_ingest_jobs_lease
+                ON audio_ingest_jobs(lease_expires_at);
+            CREATE INDEX idx_audio_ingest_jobs_updated
+                ON audio_ingest_jobs(updated_at);
+            INSERT INTO audio_ingest_jobs (
+                id, provider, provider_track_id, state, priority, attempt_count, next_retry_at,
+                lease_owner, lease_expires_at, partial_path, failure_reason, created_at, updated_at
+            )
+            SELECT id, provider, provider_track_id, state, priority, attempt_count, next_retry_at,
+                lease_owner, lease_expires_at, partial_path, failure_reason, created_at, updated_at
+            FROM audio_ingest_jobs_v8;
+            DROP TABLE audio_ingest_jobs_v8;
+            PRAGMA user_version = 9;
+            COMMIT;
+            ",
+        )?;
+    }
+    if version < 10 {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE playlists ADD COLUMN description TEXT NOT NULL DEFAULT '';
+             PRAGMA user_version = 10;
+             COMMIT;",
+        )?;
+    }
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     Ok(())
 }
@@ -418,7 +512,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, super::SCHEMA_VERSION);
         assert!(object_exists(&conn, "table", "metadata_cache_snapshots"));
         assert!(object_exists(
             &conn,
@@ -486,13 +580,12 @@ mod tests {
 
     #[test]
     fn migration_v7_to_v8_preserves_v7_data_and_adds_artwork_tables() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = v6_like_db();
         // Simulate a v7 schema state including populated metadata snapshots.
         conn.execute_batch(
             "
             PRAGMA user_version = 7;
-            CREATE TABLE artists (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE, image_path TEXT);
-            CREATE TABLE catalog_cache (key TEXT PRIMARY KEY, payload TEXT NOT NULL, fetched_at INTEGER NOT NULL);
+            DELETE FROM catalog_cache;
             CREATE TABLE metadata_cache_snapshots (
                 cache_key               TEXT PRIMARY KEY NOT NULL,
                 namespace               TEXT NOT NULL,
@@ -521,7 +614,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, super::SCHEMA_VERSION);
         // v7 data preserved.
         let legacy_rows: i64 = conn
             .query_row("SELECT COUNT(*) FROM catalog_cache", [], |r| r.get(0))
@@ -547,7 +640,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
+        assert_eq!(version, super::SCHEMA_VERSION);
         assert!(object_exists(&conn, "table", "metadata_cache_snapshots"));
         assert!(object_exists(&conn, "table", "artwork_blobs"));
         assert!(object_exists(&conn, "table", "artwork_entries"));

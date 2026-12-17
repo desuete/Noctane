@@ -1,4 +1,4 @@
-﻿import { ListMusic, Maximize2 } from "lucide-react";
+﻿import { ListMusic, Mic2, Maximize2 } from "lucide-react";
 import { Artwork } from "@/components/ui/Artwork";
 import { EntityLink } from "@/components/library/EntityLink";
 import { SoundcloudAttribution } from "@/components/catalog/badges";
@@ -7,10 +7,12 @@ import { currentTrack, usePlayerStore } from "@/store/playerStore";
 import { ControlButton, ProgressBar, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
 import { TrackActions } from "@/components/player/TrackActions";
 
-export function PlayerBar({ onOpenNowPlaying, onToggleQueue, queueOpen }: {
+export function PlayerBar({ onOpenNowPlaying, onToggleQueue, queueOpen, onLyrics, lyricsOpen }: {
   onOpenNowPlaying: () => void;
   onToggleQueue: () => void;
   queueOpen: boolean;
+  onLyrics?: () => void;
+  lyricsOpen?: boolean;
 }) {
   const track = usePlayerStore(currentTrack);
   const error = usePlayerStore((s) => s.error);
@@ -44,6 +46,7 @@ export function PlayerBar({ onOpenNowPlaying, onToggleQueue, queueOpen }: {
           ) : <ProgressBar disabled={!track} />}
         </div>
         <div className="transport-utilities">
+          {onLyrics && <ControlButton label="Lyrics" onClick={onLyrics} expanded={lyricsOpen}><Mic2 size={18} aria-hidden="true" /></ControlButton>}
           <ControlButton label="Queue" onClick={onToggleQueue} expanded={queueOpen}>
             <ListMusic size={19} aria-hidden="true" />
           </ControlButton>

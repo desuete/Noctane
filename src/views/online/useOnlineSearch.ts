@@ -13,9 +13,9 @@ import { useNavigationStore } from "@/store/navigationStore";
  * updates them and updates the cache. Outdated responses are ignored by
  * `useCatalogQuery`'s request counter.
  */
-export function useOnlineSearch() {
+export function useOnlineSearch(enabled = true) {
   const typed = useNavigationStore((s) => s.query);
-  const query = useDebouncedValue(typed, 150).trim();
+  const query = useDebouncedValue(enabled ? typed : "", 150).trim();
   const searchOpId = perfLogEventOpId();
   const activeTimerLabel = useRef<string | null>(null);
 

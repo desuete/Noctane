@@ -35,7 +35,7 @@ pub(super) struct ResolvedStream {
     pub available_at: Option<SystemTime>,
     pub ready_at: Option<Instant>,
     pub extraction_mode: ExtractionMode,
-    cached_until: Instant,
+    pub(super) cached_until: Instant,
     provider_expiry: Option<SystemTime>,
 }
 

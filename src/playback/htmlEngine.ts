@@ -17,11 +17,7 @@ export function readStoredVolume(): number {
 }
 
 export function storeVolume(volume: number) {
-  try {
-    localStorage.setItem(VOLUME_KEY, String(volume));
-  } catch {
-    /* not remembered */
-  }
+  localStorage.setItem(VOLUME_KEY, String(volume));
 }
 
 /**

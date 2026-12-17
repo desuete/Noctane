@@ -1,7 +1,8 @@
-﻿import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 
 export interface CacheStatus {
   usageBytes: number;
+  diskBytes?: number;
   readyTrackCount: number;
   limitBytes: number | null;
   unlimited: boolean;
@@ -26,6 +27,7 @@ export interface EnforceCacheLimitResult {
 
 export interface ArtworkCacheStatus {
   usageBytes: number;
+  diskBytes?: number;
   readyBlobCount: number;
   readyEntryCount: number;
   limitBytes: number | null;
@@ -78,6 +80,7 @@ export const artworkCacheApi = {
     invoke<ArtworkCacheStatus>("artwork_cache_set_limit", { request: { bytes, unlimited: false } }),
   setUnlimited: () =>
     invoke<ArtworkCacheStatus>("artwork_cache_set_limit", { request: { unlimited: true } }),
+  clear: () => invoke<ClearCacheResult>("artwork_cache_clear"),
   enforceLimit: () => invoke<EnforceArtworkCacheLimitResult>("artwork_cache_enforce_limit"),
   acquireLease: (cacheKey: string, provider: string, sourceUrl: string | null) =>
     invoke<AcquireLeaseDto>("artwork_cache_acquire_lease", {

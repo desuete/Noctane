@@ -54,11 +54,16 @@
       "assetProtocol": {
         "enable": true,
         "scope": {
-          "allow": ["$APPDATA/artwork-cache/blobs/**"],
+          "allow": ["$APPDATA/artwork-cache/blobs/**", "$APPDATA/artwork/*"],
           "deny": [],
           "requireLiteralLeadingDot": false
         }
       }
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": { "schemes": ["noctane"] }
     }
   },
   "bundle": {

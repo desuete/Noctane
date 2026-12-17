@@ -149,6 +149,55 @@ pub fn get_playlist(db: State<'_, Db>, playlist_id: i64) -> AppResult<PlaylistDe
         .ok_or_else(|| AppError::NotFound(format!("playlist {playlist_id}")))
 }
 
+#[tauri::command(async)]
+pub fn set_liked(db: State<'_, Db>, track_id: i64, liked: bool) -> AppResult<()> {
+    db.with(|c| repo::set_liked(c, track_id, liked))
+}
+
+#[tauri::command(async)]
+pub fn save_playlist(
+    db: State<'_, Db>,
+    id: Option<i64>,
+    name: String,
+    description: String,
+) -> AppResult<i64> {
+    db.with(|c| repo::save_playlist(c, id, &name, &description))
+}
+
+#[tauri::command(async)]
+pub fn edit_playlist_tracks(
+    db: State<'_, Db>,
+    playlist_id: i64,
+    track_id: Option<i64>,
+    entry_id: Option<i64>,
+) -> AppResult<()> {
+    db.with(|c| repo::edit_playlist_tracks(c, playlist_id, track_id, entry_id))
+}
+
+#[tauri::command(async)]
+pub fn get_track_lyrics(db: State<'_, Db>, track_id: i64) -> AppResult<Option<String>> {
+    use std::io::Read;
+    let path: String = db.with(|c| {
+        Ok(c.query_row(
+            "SELECT source_ref FROM tracks WHERE id = ?1 AND source = 'local'",
+            [track_id],
+            |row| row.get(0),
+        )?)
+    })?;
+    let sidecar = PathBuf::from(path).with_extension("lrc");
+    let metadata = match sidecar.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !metadata.is_file() || metadata.len() > 512 * 1024 {
+        return Ok(None);
+    }
+    let mut lyrics = String::new();
+    std::fs::File::open(sidecar)?.take(512 * 1024).read_to_string(&mut lyrics)?;
+    Ok(Some(lyrics))
+}
+
 /// Imports audio files and/or folders (recursively). Emits
 /// `library://scan-progress` events while running and resolves with a report.
 #[tauri::command]
@@ -204,11 +253,41 @@ pub struct SetCacheLimitRequest {
     pub unlimited: Option<bool>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheDiskStatus<T> {
+    #[serde(flatten)]
+    status: T,
+    disk_bytes: u64,
+}
+
+fn cache_disk_bytes(root: &std::path::Path) -> AppResult<u64> {
+    walkdir::WalkDir::new(root).follow_links(false).follow_root_links(false).into_iter()
+        .try_fold(0u64, |total, entry| {
+            let entry = entry.map_err(|error| AppError::Io(format!("Could not measure cache usage: {error}")))?;
+            if !entry.file_type().is_file() {
+                return Ok(total);
+            }
+            match std::fs::symlink_metadata(entry.path()) {
+                Ok(metadata) if metadata.is_file() => Ok(total.saturating_add(metadata.len())),
+                Ok(_) => Ok(total),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(total),
+                Err(error) => Err(error.into()),
+            }
+        })
+}
+
 /// Returns cache statistics and current configured limit.
 #[tauri::command]
-pub async fn cache_get_status(db: State<'_, Db>) -> AppResult<crate::audio_cache::CacheStatus> {
+pub async fn cache_get_status(
+    db: State<'_, Db>,
+    paths: State<'_, crate::audio_cache::AudioCachePaths>,
+) -> AppResult<CacheDiskStatus<crate::audio_cache::CacheStatus>> {
     let db = db.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || crate::audio_cache::get_cache_status(&db))
+    let root = paths.root.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(CacheDiskStatus { status: crate::audio_cache::get_cache_status(&db)?, disk_bytes: cache_disk_bytes(&root)? })
+    })
         .await
         .map_err(|e| AppError::Provider(format!("cache status task failed: {e}")))?
 }
@@ -288,10 +367,12 @@ pub async fn cache_enforce_limit(
 #[tauri::command]
 pub async fn artwork_cache_get_status(
     db: State<'_, Db>,
-) -> AppResult<crate::artwork_cache::ArtworkCacheStatus> {
+    paths: State<'_, crate::artwork_cache::ArtworkCachePaths>,
+) -> AppResult<CacheDiskStatus<crate::artwork_cache::ArtworkCacheStatus>> {
     let db = db.inner().clone();
+    let root = paths.root.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        crate::artwork_cache::get_artwork_cache_status(&db)
+        Ok(CacheDiskStatus { status: crate::artwork_cache::get_artwork_cache_status(&db)?, disk_bytes: cache_disk_bytes(&root)? })
     })
     .await
     .map_err(|e| AppError::Provider(format!("artwork cache status task failed: {e}")))?
@@ -330,6 +411,40 @@ pub async fn artwork_cache_set_limit(
     })
     .await
     .map_err(|e| AppError::Provider(format!("artwork cache set-limit task failed: {e}")))?
+}
+
+/// Clears eligible artwork through the same lease and blob-reference checks as invalidation.
+#[tauri::command]
+pub async fn artwork_cache_clear(
+    db: State<'_, Db>,
+    paths: State<'_, crate::artwork_cache::ArtworkCachePaths>,
+    registry: State<'_, crate::artwork_cache::ArtworkActiveUseRegistry>,
+) -> AppResult<crate::audio_cache::ClearCacheResult> {
+    let db = db.inner().clone();
+    let paths = paths.inner().clone();
+    let registry = registry.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        use crate::artwork_cache::{self, InvalidationOutcome};
+        let keys = db.with(|conn| {
+            let mut query = conn.prepare("SELECT cache_key FROM artwork_entries WHERE entry_state = 'ready'")?;
+            let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        let mut result = crate::audio_cache::ClearCacheResult::default();
+        for key in keys {
+            match artwork_cache::invalidate_entry(&db, &paths, &registry, &key)? {
+                InvalidationOutcome::Removed { bytes } => {
+                    result.entries_removed += 1;
+                    result.bytes_removed += bytes;
+                }
+                InvalidationOutcome::Protected => result.entries_protected += 1,
+                InvalidationOutcome::Failed => result.entries_failed += 1,
+            }
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|error| AppError::Provider(format!("Artwork cache clear task failed: {error}")))?
 }
 
 /// Enforces the current configured artwork cache limit. Unlimited skips size-based eviction.

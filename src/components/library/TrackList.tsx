@@ -15,11 +15,13 @@ export function indexLabelFor(track: Track, position: number, numbering: Numberi
 
 interface Props {
   tracks: Track[];
+  onRemove?: (track: Track) => void;
   columns: TrackColumns;
   numbering?: Numbering;
   rowHeight?: number;
   presentation?: "music";
   showHeader?: boolean;
+  playSingle?: boolean;
   sort?: SortState;
   onSort?: (key: SortKey) => void;
 }
@@ -27,11 +29,13 @@ interface Props {
 /** Non-virtualized list for short lists (albums, artist pages, playlists). */
 export function TrackList({
   tracks,
+  onRemove,
   columns,
   numbering = "position",
   rowHeight = 48,
   presentation,
   showHeader = true,
+  playSingle = false,
   sort,
   onSort,
 }: Props) {
@@ -44,11 +48,12 @@ export function TrackList({
           <TrackRow
             key={`${track.id}-${i}`}
             track={track}
+            onRemove={onRemove && (() => onRemove(track))}
             columns={columns}
             height={rowHeight}
             presentation={presentation}
             indexLabel={columns.index ? indexLabelFor(track, i, numbering, multiDisc) : undefined}
-            onPlay={() => playLocalTracks(tracks, i)}
+            onPlay={track.filePath ? () => playSingle ? playLocalTracks([track], 0) : playLocalTracks(tracks, i) : undefined}
           />
         ))}
       </div>

@@ -1,3 +1,4 @@
+import { useSettingsStore } from "@/store/settingsStore";
 import { discordApi } from "@/services/discordApi";
 import { currentTrack, usePlayerStore, useProgressStore } from "@/store/playerStore";
 import { DEFAULT_DISCORD_SETTINGS, type DiscordSettings } from "@/types/catalog";
@@ -6,11 +7,18 @@ let settings: DiscordSettings = DEFAULT_DISCORD_SETTINGS;
 let connectionStatus: "connected" | "not_running" | "failed" | "disconnected" = "disconnected";
 let lastKey = "";
 let lastSentAt = 0;
+let clearingTrack: string | null = null;
+let syncTask = Promise.resolve();
+let requested = 0;
+let lastConnectionStatus: string | null = null;
 
-export function setDiscordSettings(next: DiscordSettings) {
+export function setDiscordSettings(next: DiscordSettings, apply = true) {
   settings = next;
   lastKey = "";
-  void syncDiscordPresence(true);
+  if (apply) {
+    clearingTrack = null;
+    void syncDiscordPresence(true).catch(() => undefined);
+  }
 }
 
 export function setConnectionStatus(status: "connected" | "not_running" | "failed" | "disconnected") {
@@ -30,7 +38,15 @@ function trackIsHidden(track: ReturnType<typeof currentTrack>) {
   return false;
 }
 
+export function discordText(value: string) {
+  return Array.from(value.replace(/[\x00-\x1f\x7f]/g, " ")).slice(0, 128).join("");
+}
+
 function buildActivity() {
+  const { privateSession, shareListening } = useSettingsStore.getState();
+  if (privateSession || !shareListening) return null;
+  if (clearingTrack && clearingTrack === currentTrack(usePlayerStore.getState())?.id) return null;
+  clearingTrack = null;
   if (!settings.enabled || settings.displayMode === "disabled") return null;
 
   const player = usePlayerStore.getState();
@@ -40,7 +56,7 @@ function buildActivity() {
   if (settings.displayMode === "minimal") {
     return {
       details: settings.showStatus ? (player.status === "paused" ? "Paused in Noctane" : "Listening in Noctane") : "Noctane",
-      assets: settings.showNoctaneLogo || settings.useNoctaneBranding ? { largeText: "Noctane" } : undefined,
+      assets: settings.showNoctaneLogo || settings.useNoctaneBranding ? { large_image: "noctane", large_text: "Noctane" } : undefined,
     };
   }
 
@@ -48,15 +64,16 @@ function buildActivity() {
     return {
       details: settings.customDetails || "Listening in Noctane",
       state: settings.customState || undefined,
-      assets: settings.showNoctaneLogo || settings.useNoctaneBranding ? { largeText: "Noctane" } : undefined,
+      assets: settings.showNoctaneLogo || settings.useNoctaneBranding ? { large_image: "noctane", large_text: "Noctane" } : undefined,
     };
   }
 
-  const details = settings.showTitle ? track.title : "Listening in Noctane";
+  const details = settings.showTitle ? discordText(track.title) : "Listening in Noctane";
   const parts: string[] = [];
   if (settings.showArtist && track.artistName) parts.push(track.artistName);
   if (settings.showAlbum && track.albumTitle) parts.push(track.albumTitle);
-  const state = parts.join(" • ") || undefined;
+  if (settings.showStatus) parts.push(player.status === "paused" ? "Paused" : "Playing");
+  const state = discordText(parts.join(" • ")) || undefined;
 
   let timestamps: { start: number; end: number } | undefined;
   if (settings.showTimestamps && player.status === "playing") {
@@ -69,17 +86,17 @@ function buildActivity() {
   }
 
   const assets: Record<string, string> = {};
-  if (settings.showArtwork && settings.useAlbumArtwork && track.artworkSrc?.startsWith("http")) {
+  if (settings.showArtwork && settings.useAlbumArtwork && track.artworkSrc?.startsWith("https://")) {
     assets.large_image = track.artworkSrc;
-    if (track.albumTitle) assets.large_text = track.albumTitle;
+    if (track.albumTitle) assets.large_text = discordText(track.albumTitle);
   }
   if (settings.showNoctaneLogo || settings.useNoctaneBranding) {
     if (!assets.large_image) assets.large_image = "noctane";
     assets.large_text = assets.large_text || "Noctane";
   }
-  if (settings.showStatus) assets.small_text = player.status === "paused" ? "Paused" : "Playing";
 
   return {
+    type: 2,
     details,
     state,
     timestamps,
@@ -87,23 +104,28 @@ function buildActivity() {
   };
 }
 
-export async function syncDiscordPresence(force = false) {
+export function syncDiscordPresence(force = false): Promise<void> {
   const activity = buildActivity();
   const key = JSON.stringify({ enabled: settings.enabled, mode: settings.displayMode, activity });
   const now = Date.now();
-  if (!force && key === lastKey && now - lastSentAt < 5000) return;
-  if (!force && now - lastSentAt < 1200) return;
+  if (!force && (key === lastKey || now - lastSentAt < 1200)) return Promise.resolve();
   lastKey = key;
   lastSentAt = now;
-  try {
-    if (!activity) {
-      await discordApi.clearPresence();
-    } else {
-      await discordApi.updatePresence(activity);
-    }
-  } catch {
-    // Presence is best-effort; playback must not fail on Discord IPC issues.
-  }
+  const version = ++requested;
+  const job = syncTask.then(async () => {
+    if (version !== requested) return;
+    if (activity) await discordApi.updatePresence(activity);
+    else await discordApi.clearPresence();
+  });
+  syncTask = job.catch(() => {
+    if (version === requested) lastKey = "";
+  });
+  return force ? job : syncTask;
+}
+
+export async function clearDiscordActivity() {
+  clearingTrack = currentTrack(usePlayerStore.getState())?.id ?? null;
+  await syncDiscordPresence(true);
 }
 
 export async function refreshConnectionStatus(): Promise<"connected" | "not_running" | "failed" | "disconnected"> {
@@ -125,6 +147,18 @@ let started = false;
 export function startDiscordPresenceSync() {
   if (started) return;
   started = true;
+  setInterval(() => {
+    if (!settings.enabled || settings.displayMode === "disabled") return;
+    void refreshConnectionStatus().then((status) => {
+      if (status === "connected" && lastConnectionStatus !== status) {
+        void syncDiscordPresence(true).catch(() => undefined);
+      }
+      lastConnectionStatus = status;
+    });
+  }, 5000);
   usePlayerStore.subscribe(() => void syncDiscordPresence());
   useProgressStore.subscribe(() => void syncDiscordPresence());
+  useSettingsStore.subscribe((settings, previous) => {
+    if (settings.privateSession !== previous.privateSession || settings.shareListening !== previous.shareListening) void syncDiscordPresence(true).catch(() => undefined);
+  });
 }

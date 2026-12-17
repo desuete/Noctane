@@ -13,6 +13,7 @@ mod perf_logging;
 mod player;
 mod repo;
 mod scanner;
+mod settings;
 mod supabase;
 
 use std::sync::Arc;
@@ -25,11 +26,22 @@ use crate::error::AppError;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|_, _, _| {}))
+        .plugin(tauri_plugin_deep_link::init());
+    #[cfg(not(target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_autostart::Builder::new().build());
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .on_window_event(settings::close_window)
         .setup(|app| {
+            if let Err(error) = app.handle().plugin(tauri_plugin_global_shortcut::Builder::new().build()) {
+                eprintln!("Desktop shortcut service is unavailable: {error}");
+            }
             // NOCTANE_DATA_DIR lets development/testing runs use an isolated library.
             let dir = match std::env::var_os("NOCTANE_DATA_DIR") {
                 Some(custom) => std::path::PathBuf::from(custom),
@@ -120,6 +132,9 @@ pub fn run() {
                 &artwork_cache_registry,
             )
             .map_err(|e| AppError::Provider(format!("[artwork-cache] startup reconcile failed: {e}")))?;
+            if let Err(error) = artwork_cache::enforce_artwork_cache_limit(&database, &artwork_cache_paths, &artwork_cache_registry) {
+                eprintln!("Could not enforce the artwork cache limit at startup: {error}");
+            }
             let artwork_lease_manager = artwork_cache::ArtworkLeaseManager::new(artwork_cache_registry.clone());
             let lease_manager_clone = artwork_lease_manager.clone();
             app.manage(artwork_cache_registry);
@@ -140,12 +155,17 @@ pub fn run() {
                     .check_configured()
                     .await;
             });
+            app.manage(settings::Writes::default());
+            if let Err(error) = settings::restore(app.handle(), &database) {
+                eprintln!("Could not restore desktop settings: {error}");
+            }
             app.manage(database);
             app.manage(player::Player::new(app.handle()));
             app.manage(commands::ArtworkDir(dir.join("artwork")));
             app.manage(commands::ImportLock::default());
             // Google OAuth authentication service.
             let http_client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(12))
                 .user_agent("Noctane/0.1.0")
                 .build()
                 .map_err(|e| AppError::Provider(format!("HTTP client: {e}")))?;
@@ -154,15 +174,23 @@ pub fn run() {
             app.manage(auth::AuthPending::default());
             // Supabase authentication service.
             let supabase_client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(12))
+                .redirect(reqwest::redirect::Policy::none())
                 .user_agent("Noctane/0.1.0")
                 .build()
                 .map_err(|e| AppError::Provider(format!("Supabase HTTP client: {e}")))?;
             let supabase_config = ProviderConfig::load(database_for_config.clone(), Arc::new(KeyringStore));
             app.manage(supabase::build_supabase(supabase_client, supabase_config));
+            #[cfg(desktop)]
+            supabase::commands::listen_for_auth_callbacks(app.handle());
             // Initialize persistent performance logging.
-            perf_logging::init().map_err(|e| AppError::Provider(format!("perf log: {e}")))?;
+            if let Err(error) = perf_logging::init(&dir) {
+                eprintln!("Could not initialize the performance log: {error}");
+            }
             // Initialize artwork debug logging.
-            artwork_log::init().map_err(|e| AppError::Provider(format!("artwork log: {e}")))?;
+            if let Err(error) = artwork_log::init(&dir) {
+                eprintln!("Could not initialize the artwork log: {error}");
+            }
             if let Some(logger) = perf_logging::get() {
                 logger.log(perf_logging::PerfEntry {
                     op_id: perf_logging::new_op_id(),
@@ -173,7 +201,11 @@ pub fn run() {
                 });
             }
             // Discord Rich Presence manager.
-            let discord_manager = discord::DiscordManager::new();
+            let discord_prefs = discord::commands::load_settings(&database_for_config).unwrap_or_else(|error| {
+                eprintln!("Could not restore Discord settings: {error}");
+                Default::default()
+            });
+            let discord_manager = discord::DiscordManager::new(discord_prefs);
             app.manage(discord_manager);
             // Auto-connect to Discord in the background (reconnects if Discord starts later).
             let handle = app.handle().clone();
@@ -183,6 +215,18 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            settings::settings_library_folders,
+            settings::settings_set_library_folders,
+            settings::settings_desktop,
+            settings::settings_set_window,
+            settings::settings_set_autostart,
+            settings::settings_diagnostics,
+            settings::settings_set_diagnostics,
+            settings::settings_track_notification,
+            settings::settings_check_updates,
+            settings::settings_audio,
+            settings::settings_audio_devices,
+            settings::settings_set_audio,
             commands::get_tracks,
             commands::get_tracks_by_artist,
             commands::get_tracks_by_album,
@@ -195,6 +239,10 @@ pub fn run() {
             commands::get_album,
             commands::get_playlists,
             commands::get_playlist,
+            commands::set_liked,
+            commands::save_playlist,
+            commands::edit_playlist_tracks,
+            commands::get_track_lyrics,
             commands::import_paths,
             catalog::commands::catalog_providers,
             catalog::commands::catalog_home,
@@ -218,22 +266,25 @@ pub fn run() {
             catalog::commands::catalog_watch_next,
             #[cfg(debug_assertions)]
             catalog::commands::catalog_diag_ytm_artist_discography,
-            auth::commands::auth_google_set_client_id,
             auth::commands::auth_google_connect,
             auth::commands::auth_google_callback,
             auth::commands::auth_google_status,
             auth::commands::auth_google_disconnect,
-            supabase::commands::supabase_set_config,
+            supabase::commands::supabase_update_user,
             supabase::commands::supabase_sign_up,
             supabase::commands::supabase_sign_in,
             supabase::commands::supabase_sign_out,
             supabase::commands::supabase_status,
+            supabase::commands::supabase_sign_in_with_discord,
+            supabase::commands::supabase_cancel_discord,
+            supabase::commands::supabase_auth_progress,
             commands::cache_get_status,
             commands::cache_set_limit,
             commands::cache_clear,
             commands::cache_enforce_limit,
             commands::artwork_cache_get_status,
             commands::artwork_cache_set_limit,
+            commands::artwork_cache_clear,
             commands::artwork_cache_enforce_limit,
             commands::artwork_cache_invalidate_entry,
             commands::artwork_cache_invalidate_by_provider,
@@ -245,6 +296,13 @@ pub fn run() {
             player::player_available,
             player::player_prepare,
             player::player_play,
+            player::player_audio_capabilities,
+            #[cfg(target_os = "linux")]
+            player::player_stage_next,
+            #[cfg(target_os = "linux")]
+            player::player_start_crossfade,
+            #[cfg(target_os = "linux")]
+            player::player_cancel_crossfade,
             player::player_pause,
             player::player_resume,
             player::player_stop,

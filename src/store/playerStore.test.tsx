@@ -713,3 +713,22 @@ describe('CatalogTrackCard play behavior', () => {
     expect(queue[0].id).toBe('card:1');
   });
 });
+describe("manual queue edits", () => {
+  it("keeps inserted and removed songs when returning from shuffle", () => {
+    const current = fromCatalog(makeCatalogTrack({ key: "test:current" }))!;
+    const removed = fromCatalog(makeCatalogTrack({ key: "test:old" }))!;
+    const next = fromCatalog(makeCatalogTrack({ key: "test:next" }))!;
+    usePlayerStore.setState({ queue: [current, removed], original: [current, removed], index: 0, shuffle: false });
+    const player = usePlayerStore.getState();
+    player.toggleShuffle();
+    player.addTracks([next], 1);
+    player.removeTrack(2);
+    player.toggleShuffle();
+    expect(usePlayerStore.getState()).toMatchObject({ queue: [current, next], index: 0, shuffle: false });
+
+    player.toggleShuffle();
+    player.clearUpcoming();
+    player.toggleShuffle();
+    expect(usePlayerStore.getState().queue).toEqual([current]);
+  });
+});

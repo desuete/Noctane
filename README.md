@@ -59,6 +59,43 @@ Credentials live in the Rust backend only. They are never sent to the interface 
 Stream URLs are resolved when you press play and are never stored. Short-lived provider URLs are therefore
 always fresh, and the catalog cache keeps only metadata.
 
+## Noctane accounts
+
+Account configuration belongs to the build. Signed-in sessions still use the OS keyring.
+
+- **Development** — Copy `.env.example` to `src-tauri/config/.env.local` and fill in the project URL
+  and publishable key. Cargo reads the ignored file when you run `pnpm tauri dev` or build the debug
+  binary. To override the file for a build, export both `NOCTANE_SUPABASE_URL` and
+  `NOCTANE_SUPABASE_ANON_KEY` before invoking Cargo or Tauri. A development build can run locally
+  without account configuration.
+- **Production** — Set both variables in the release build environment before running
+  `pnpm tauri build` or `cargo build --release`. In GitHub Actions, map the public repository
+  variables to the build step’s environment. Release builds reject missing values, invalid origins
+  and privileged keys. The installed binary uses the validated project and key embedded by Cargo.
+
+`NOCTANE_SUPABASE_ANON_KEY` accepts a Supabase publishable key or a legacy public anon JWT. Use an
+HTTPS project origin for releases. Development also accepts HTTP on loopback. Keep the service-role
+key, secret keys, database password and Discord client secret out of the app build environment.
+
+### Discord sign-in
+
+In Supabase Authentication, enable Discord and add `noctane://auth/callback` under **URL Configuration
+→ Redirect URLs**. Keep the Supabase HTTPS callback in the Discord application’s OAuth2 redirects.
+Store the Discord client secret in Supabase.
+
+### Email confirmation
+
+Keep `noctane://auth/callback` in **Authentication → URL Configuration → Redirect URLs**. The
+**Confirm signup** email template should link to `{{ .ConfirmationURL }}` so Supabase verifies the
+email and follows the requested desktop redirect. A Site URL link or a hardcoded localhost link
+bypasses this flow. Use a fresh signup email after updating the app or template. Existing emails
+keep the redirect they were sent with.
+
+Open the email link on the device where you signed up so Noctane can use the verifier saved in
+its keyring. If Supabase verifies your email after the PKCE sign-in window expires, sign in with
+your password. On Linux, Noctane registers the browser callback with `xdg-mime` when you sign up
+or start Discord sign-in. The desktop session needs D-Bus and a working Secret Service keyring.
+
 ## Development
 
 ```

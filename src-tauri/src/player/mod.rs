@@ -1,14 +1,16 @@
 //! Native audio playback through a private mpv process.
 //!
-//! The interface keeps the queue (order, shuffle, repeat, history); this module plays one
-//! track at a time and reports what really happens (position, duration, status, natural end,
-//! errors) as `player://event`. Streams are resolved here, in the backend, when a track starts,
+//! The interface keeps the queue (order, shuffle, repeat, history). The native module plays
+//! the selected track, manages Linux crossfades, and reports position, duration, status, end,
+//! and errors as `player://event`. Streams are resolved here, in the backend, when a track starts,
 //! so provider credentials and short-lived URLs never reach the interface.
 
 pub mod protocol;
 
 #[cfg(any(windows, target_os = "linux"))]
 mod engine;
+#[cfg(target_os = "linux")]
+mod crossfade;
 #[cfg(target_os = "linux")]
 mod linux;
 pub(crate) mod cached_use;
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 use crate::audio_cache::ActiveUseRegistry;
 use crate::audio_cache::AudioCachePaths;
 use crate::catalog::model::ProviderId;
@@ -64,6 +66,8 @@ pub enum PlayRequest {
 }
 
 pub struct Player {
+    #[cfg(target_os = "linux")]
+    crossfade: Option<std::sync::Arc<crossfade::Crossfade>>,
     #[cfg(any(windows, target_os = "linux"))]
     engine: Option<std::sync::Arc<engine::Engine>>,
     #[cfg(any(windows, target_os = "linux"))]
@@ -125,7 +129,15 @@ impl Player {
         let engine = mpv.map(|path| {
             std::sync::Arc::new(engine::Engine::new(app.clone(), path, cached_use.clone()))
         });
+        #[cfg(target_os = "linux")]
+        let crossfade = engine.as_ref().map(|engine| {
+            let tracker = app.try_state::<ActiveUseRegistry>().zip(app.try_state::<AudioCachePaths>())
+                .map(|(registry, paths)| CachedUseTracker::new(registry.inner().clone(), paths.inner().clone()));
+            std::sync::Arc::new(crossfade::Crossfade::new(engine.clone(), tracker))
+        });
         Player {
+            #[cfg(target_os = "linux")]
+            crossfade,
             #[cfg(any(windows, target_os = "linux"))]
             engine,
             #[cfg(any(windows, target_os = "linux"))]
@@ -148,6 +160,45 @@ impl Player {
     }
 
     #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) async fn audio_devices(&self) -> AppResult<Vec<crate::settings::AudioDevice>> {
+        self.engine()?.audio_devices().await.map_err(AppError::Player)
+    }
+
+    pub(crate) async fn apply_audio_settings(
+        &self,
+        old: &crate::settings::AudioSettings,
+        new: &crate::settings::AudioSettings,
+    ) -> AppResult<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(crossfade) = &self.crossfade {
+            return crossfade.apply_settings(old, new).await.map_err(engine_error);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        return self.engine()?.apply_audio_settings(old, new).await.map_err(engine_error);
+        #[cfg(not(any(windows, target_os = "linux")))]
+        self.engine().map(|_| ())
+    }
+
+    pub(crate) async fn audio_preferences_saved(
+        &self,
+        old: &crate::settings::AudioSettings,
+        new: &crate::settings::AudioSettings,
+    ) {
+        #[cfg(target_os = "linux")]
+        if let Some(crossfade) = &self.crossfade {
+            crossfade.preferences_saved(old, new).await;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (old, new);
+    }
+
+    pub(crate) fn supports_data_saver(&self) -> bool {
+        #[cfg(any(windows, target_os = "linux"))]
+        return self.engine.as_ref().is_some_and(|engine| engine.has_ytdlp());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        false
+    }
+
     fn engine(&self) -> AppResult<&engine::Engine> {
         self.engine.as_deref().ok_or_else(|| {
             #[cfg(windows)]
@@ -169,6 +220,10 @@ impl Player {
     /// Engine shutdown completes first; tracker shutdown runs after, without holding player/session/engine locks.
     /// Repeated calls are safe (engine/tracker shutdown are idempotent in effect).
     pub async fn shutdown(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(crossfade) = &self.crossfade {
+            crossfade.shutdown().await;
+        }
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(engine) = &self.engine {
             engine.shutdown().await;
@@ -272,6 +327,10 @@ pub struct PlaybackSelection {
 pub async fn player_prepare(player: State<'_, Player>) -> AppResult<Option<u64>> {
     #[cfg(any(windows, target_os = "linux"))]
     if player.available().await {
+        #[cfg(target_os = "linux")]
+        if let Some(crossfade) = &player.crossfade {
+            return Ok(Some(crossfade.register_client().await));
+        }
         return Ok(Some(player.engine()?.register_playback_client()));
     }
     Ok(None)
@@ -307,6 +366,32 @@ pub(crate) fn resolve_cached_catalog_target(
     Some(PathBuf::from(entry.file_path))
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+fn resolve_catalog_variant(
+    db: &Db,
+    paths: &AudioCachePaths,
+    provider: ProviderId,
+    provider_id: &str,
+    quality: crate::settings::AudioQuality,
+) -> Option<PathBuf> {
+    if provider != ProviderId::YouTubeMusic {
+        return resolve_cached_catalog_target(db, paths, provider, provider_id);
+    }
+    let provider = provider.as_str();
+    let quality = quality.cache_key();
+    let entry = match crate::audio_cache::get_playable_variant(db, paths, provider, provider_id, quality) {
+        Ok(entry) => entry?,
+        Err(error) => {
+            eprintln!("[audio-cache] lookup failed for {provider}:{provider_id}:{quality}: {error}");
+            return None;
+        }
+    };
+    if let Err(error) = crate::audio_cache::touch_variant(db, provider, provider_id, quality) {
+        eprintln!("[audio-cache] touch failed for {provider}:{provider_id}:{quality}: {error}");
+    }
+    Some(entry.file_path.into())
+}
+
 /// Starts a track, replacing the current one. Returns the generation that its events carry.
 #[tauri::command]
 pub async fn player_play(
@@ -320,12 +405,23 @@ pub async fn player_play(
     client_to_command_dispatch_ms: Option<u64>,
     selection_order: Option<PlaybackSelection>,
 ) -> AppResult<u64> {
+    if let PlayRequest::Catalog { provider, .. } = &request {
+        catalog.require_enabled(*provider)?;
+    }
     let start = Instant::now();
     let op_id = playback_request_id.unwrap_or_else(new_op_id);
     #[cfg(any(windows, target_os = "linux"))]
     let (engine, generation) = {
-        let engine = player.engine()?;
-        let generation = engine.reserve_selection(selection_order).map_err(|failure| {
+        player.engine()?;
+        let engine = std::sync::Arc::clone(player.engine.as_ref().expect("checked above"));
+        #[cfg(target_os = "linux")]
+        let selected = match &player.crossfade {
+            Some(crossfade) => crossfade.reserve(selection_order, volume).await,
+            None => engine.reserve_selection(selection_order).map(|generation| (engine, generation)).map_err(|e| e.to_string()),
+        };
+        #[cfg(windows)]
+        let selected = engine.reserve_selection(selection_order).map(|generation| (engine, generation)).map_err(|e| e.to_string());
+        selected.map_err(|failure| {
             if let Some(logger) = crate::perf_logging::get() {
                 logger.log(PerfEntry {
                     op_id: op_id.clone(),
@@ -335,9 +431,8 @@ pub async fn player_play(
                     details: Some("reason=replaced_before_admission".into()),
                 });
             }
-            engine_error(failure.to_string())
-        })?;
-        (engine, generation)
+            engine_error(failure)
+        })?
     };
     let admission_us = start.elapsed().as_micros();
     let provider_label = match &request {
@@ -377,27 +472,28 @@ pub async fn player_play(
     let resolve_start = Instant::now();
     #[cfg(any(windows, target_os = "linux"))]
     {
-        // Determine validated cached handoff target before selecting playback source.
-        // Registration happens only after validation, selection, and engine provides generation+session ID.
-        let cached_handoff: Option<PathBuf> = match &request {
-            PlayRequest::Catalog {
-                provider,
-                provider_id,
-            } => resolve_cached_catalog_target(&db, &cache_paths, *provider, provider_id).and_then(
-                |_| {
-                    crate::audio_cache::get_playable_ready_entry(
-                        &db,
-                        &cache_paths,
-                        provider.as_str(),
-                        provider_id,
-                    )
-                    .ok()
-                    .flatten()
-                    .map(|e| PathBuf::from(e.file_path))
-                },
-            ),
-            _ => None,
+        let quality = match &request {
+            PlayRequest::Catalog { provider: ProviderId::YouTubeMusic, .. } => crate::settings::audio_preferences(&db)?.quality,
+            _ => crate::settings::AudioQuality::BestAvailable,
         };
+        let cached_handoff = match &request {
+            PlayRequest::Catalog { provider, provider_id } =>
+                resolve_catalog_variant(&db, &cache_paths, *provider, provider_id, quality),
+            PlayRequest::Local { .. } => None,
+        };
+        if let Some(logger) = crate::perf_logging::get().filter(|_| cached_handoff.is_some()) {
+            let cache_quality = match &request {
+                PlayRequest::Catalog { provider: ProviderId::YouTubeMusic, .. } => quality.cache_key(),
+                _ => "legacy",
+            };
+            logger.log(PerfEntry {
+                op_id: op_id.clone(),
+                elapsed_ms: start.elapsed().as_millis(),
+                provider: Some(provider_label.clone()),
+                event: "audio_cache.file_hit".into(),
+                details: Some(format!("quality={cache_quality}")),
+            });
+        }
         let (target, headers, cached_blob_for_engine) = match request {
             PlayRequest::Local { ref file_path } => (
                 Target::validate_file(&file_path).map_err(AppError::Player)?,
@@ -416,19 +512,7 @@ pub async fn player_play(
                         Some(cached_path),
                     )
                 } else if provider == ProviderId::YouTubeMusic {
-                    // The engine resolves and refreshes the media URL for this video.
-                    let watch_url = format!("https://www.youtube.com/watch?v={provider_id}");
-                    eprintln!(
-                        "[noctane:timing] play({:?}) watch_url={} total_before_mpv={}ms",
-                        provider,
-                        watch_url,
-                        start.elapsed().as_millis()
-                    );
-                    (
-                        Target::validate_url(&watch_url).map_err(AppError::Provider)?,
-                        Vec::new(),
-                        None,
-                    )
+                    (youtube_target(provider_id)?, Vec::new(), None)
                 } else {
                     let resolved = catalog.playback(provider, &provider_id).await?;
                     let resolve_ms = resolve_start.elapsed().as_millis();
@@ -458,13 +542,14 @@ pub async fn player_play(
         let engine_start = Instant::now();
         let target_prepare_us = engine_start.duration_since(resolve_start).as_micros();
         let result = engine
-            .play_reserved(
+            .play_reserved_with_quality(
                 generation,
                 target,
                 &headers,
                 volume,
                 op_id.clone(),
                 cached_blob_for_engine,
+                quality,
             )
             .await
             .map_err(engine_error);
@@ -510,6 +595,10 @@ pub async fn player_play(
 
 #[tauri::command]
 pub async fn player_pause(player: State<'_, Player>) -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(crossfade) = &player.crossfade {
+        return crossfade.pause(true).await.map_err(engine_error);
+    }
     #[cfg(any(windows, target_os = "linux"))]
     return player.engine()?.pause().await.map_err(engine_error);
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -518,6 +607,10 @@ pub async fn player_pause(player: State<'_, Player>) -> AppResult<()> {
 
 #[tauri::command]
 pub async fn player_resume(player: State<'_, Player>) -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(crossfade) = &player.crossfade {
+        return crossfade.pause(false).await.map_err(engine_error);
+    }
     #[cfg(any(windows, target_os = "linux"))]
     return player.engine()?.resume().await.map_err(engine_error);
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -529,6 +622,10 @@ pub async fn player_stop(
     player: State<'_, Player>,
     selection_order: Option<PlaybackSelection>,
 ) -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(crossfade) = &player.crossfade {
+        return crossfade.stop(selection_order).await.map_err(engine_error);
+    }
     #[cfg(any(windows, target_os = "linux"))]
     return player.engine()?.stop(selection_order).await.map_err(engine_error);
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -537,6 +634,10 @@ pub async fn player_stop(
 
 #[tauri::command]
 pub async fn player_seek(player: State<'_, Player>, position_ms: u64) -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(crossfade) = &player.crossfade {
+        return crossfade.seek(position_ms).await.map_err(engine_error);
+    }
     #[cfg(any(windows, target_os = "linux"))]
     return player
         .engine()?
@@ -552,6 +653,10 @@ pub async fn player_seek(player: State<'_, Player>, position_ms: u64) -> AppResu
 
 #[tauri::command]
 pub async fn player_set_volume(player: State<'_, Player>, volume: f64) -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(crossfade) = &player.crossfade {
+        return crossfade.set_volume(volume).await.map_err(engine_error);
+    }
     #[cfg(any(windows, target_os = "linux"))]
     return player
         .engine()?
@@ -567,6 +672,10 @@ pub async fn player_set_volume(player: State<'_, Player>, volume: f64) -> AppRes
 
 #[tauri::command]
 pub async fn player_set_muted(player: State<'_, Player>, muted: bool) -> AppResult<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(crossfade) = &player.crossfade {
+        return crossfade.set_muted(muted).await.map_err(engine_error);
+    }
     #[cfg(any(windows, target_os = "linux"))]
     return player
         .engine()?
@@ -578,6 +687,101 @@ pub async fn player_set_muted(player: State<'_, Player>, muted: bool) -> AppResu
         let _ = muted;
         player.engine().map(|_| ())
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioCapabilities {
+    crossfade: bool,
+    youtube_data_saver: bool,
+}
+
+#[tauri::command]
+pub fn player_audio_capabilities(player: State<'_, Player>) -> AudioCapabilities {
+    #[cfg(target_os = "linux")]
+    let crossfade = player.crossfade.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let crossfade = false;
+    AudioCapabilities { crossfade, youtube_data_saver: player.supports_data_saver() }
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn player_stage_next(
+    player: State<'_, Player>,
+    db: State<'_, Db>,
+    paths: State<'_, AudioCachePaths>,
+    catalog: State<'_, Catalog>,
+    request: PlayRequest,
+    id: String,
+    from: String,
+    order: PlaybackSelection,
+) -> AppResult<Option<crossfade::PreparedTrack>> {
+    let Some(crossfade) = &player.crossfade else { return Ok(None) };
+    let preferences = crate::settings::audio_preferences(&db)?;
+    if preferences.crossfade_seconds == 0 {
+        return Ok(None);
+    }
+    let source = match request {
+        PlayRequest::Local { file_path } => crossfade::Source {
+            target: Target::validate_file(&file_path).map_err(engine_error)?,
+            headers: Vec::new(), cached_blob: None, quality: preferences.quality,
+        },
+        PlayRequest::Catalog { provider: ProviderId::YouTubeMusic, provider_id } => {
+            catalog.require_enabled(ProviderId::YouTubeMusic)?;
+            let cached_blob = resolve_catalog_variant(&db, &paths, ProviderId::YouTubeMusic, &provider_id, preferences.quality);
+            let target = match &cached_blob {
+                Some(path) => Target::validate_file(&path.to_string_lossy()).map_err(engine_error)?,
+                None => youtube_target(&provider_id)?,
+            };
+            crossfade::Source { target, headers: Vec::new(), cached_blob, quality: preferences.quality }
+        }
+        PlayRequest::Catalog { provider: ProviderId::Soundcloud, provider_id } => {
+            catalog.require_enabled(ProviderId::Soundcloud)?;
+            let cached_blob = resolve_cached_catalog_target(&db, &paths, ProviderId::Soundcloud, &provider_id);
+            let (target, headers) = match &cached_blob {
+                Some(path) => (Target::validate_file(&path.to_string_lossy()).map_err(engine_error)?, Vec::new()),
+                None => {
+                    let stream = catalog.playback(ProviderId::Soundcloud, &provider_id).await?;
+                    (Target::validate_url(&stream.url).map_err(AppError::Provider)?, stream.headers)
+                }
+            };
+            crossfade::Source { target, headers, cached_blob, quality: preferences.quality }
+        }
+        // MassiveMusic requires per-play accounting. Regular playback owns one report at a time.
+        PlayRequest::Catalog { .. } => return Ok(None),
+    };
+    crossfade.stage(source, id, from, order).await.map_err(engine_error)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn player_start_crossfade(
+    player: State<'_, Player>,
+    db: State<'_, Db>,
+    id: String,
+    order: PlaybackSelection,
+) -> AppResult<Option<u64>> {
+    let Some(crossfade) = &player.crossfade else { return Ok(None) };
+    let preferences = crate::settings::audio_preferences(&db)?;
+    crossfade.start(&id, preferences.crossfade_seconds, preferences.quality, order).await.map_err(engine_error)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub async fn player_cancel_crossfade(player: State<'_, Player>, id: String, order: PlaybackSelection) -> AppResult<bool> {
+    match &player.crossfade {
+        Some(crossfade) => Ok(crossfade.cancel(&id, order).await),
+        None => Ok(false),
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn youtube_target(provider_id: &str) -> AppResult<Target> {
+    if provider_id.len() != 11 || !provider_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+        return Err(AppError::Provider("Invalid YouTube Music video ID".into()));
+    }
+    Target::validate_url(&format!("https://www.youtube.com/watch?v={provider_id}")).map_err(AppError::Provider)
 }
 
 /// Temporary debug-only seam for Phase 2D runtime verification.
@@ -718,6 +922,8 @@ mod tests {
     #[tokio::test]
     async fn prefetch_without_native_engine_returns_unavailable() {
         let player = Player {
+            #[cfg(target_os = "linux")]
+            crossfade: None,
             #[cfg(target_os = "linux")]
             engine: None,
             #[cfg(target_os = "linux")]

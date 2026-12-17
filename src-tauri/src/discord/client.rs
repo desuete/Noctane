@@ -1,183 +1,213 @@
-//! Discord IPC client for Windows.
-//!
-//! Connects to Discord's named pipes \\?\pipe\discord-ipc-0 through 9.
-//! Protocol: 8-byte header (opcode LE u32 + length LE u32) + JSON payload.
+//! Discord's local IPC transport and framed activity messages.
 
-use serde::{Deserialize, Serialize};
+use std::{path::PathBuf, time::Duration};
 
-#[cfg(windows)]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(windows)]
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use serde_json::{json, Value};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 #[cfg(windows)]
-const PIPE_BASE: &str = r"\\?\pipe\discord-ipc-";
+use tokio::net::windows::named_pipe::ClientOptions;
+#[cfg(unix)]
+use tokio::net::UnixStream;
 
-#[derive(Debug, Serialize)]
-struct Handshake {
-    v: u32,
-    client_id: String,
-}
+trait IpcStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> IpcStream for T {}
 
-#[derive(Debug, Deserialize)]
-struct HandshakeResponse {
-    cmd: String,
-    evt: Option<String>,
-}
+type Error = String;
 
+#[derive(Default)]
 pub struct DiscordClient {
-    #[cfg(windows)]
-    connection: Option<NamedPipeClient>,
-    #[cfg(not(windows))]
-    connection: Option<()>,
-    client_id: Option<String>,
+    connection: Option<Box<dyn IpcStream>>,
 }
 
 impl DiscordClient {
     pub fn new() -> Self {
-        DiscordClient {
-            connection: None,
-            client_id: None,
+        Self::default()
+    }
+
+    async fn write_frame(stream: &mut dyn IpcStream, op: u32, body: &[u8]) -> Result<(), Error> {
+        stream
+            .write_all(&op.to_le_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .write_all(&(body.len() as u32).to_le_bytes())
+            .await
+            .map_err(|error| error.to_string())?;
+        stream
+            .write_all(body)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn read_message(stream: &mut dyn IpcStream) -> Result<Value, Error> {
+        loop {
+            let mut header = [0; 8];
+            stream
+                .read_exact(&mut header)
+                .await
+                .map_err(|error| error.to_string())?;
+            let op = u32::from_le_bytes(header[..4].try_into().unwrap());
+            let length = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+            if length > 1024 * 1024 {
+                return Err("Discord sent an oversized IPC frame.".into());
+            }
+            let mut body = vec![0; length];
+            stream
+                .read_exact(&mut body)
+                .await
+                .map_err(|error| error.to_string())?;
+            match op {
+                1 => return serde_json::from_slice(&body).map_err(|error| error.to_string()),
+                2 => return Err("Discord closed its IPC connection.".into()),
+                3 => Self::write_frame(stream, 4, &body).await?,
+                _ => return Err("Discord returned an unexpected IPC frame.".into()),
+            }
         }
     }
 
-    #[cfg(windows)]
-    fn frame(opcode: u32, payload: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + payload.len());
-        out.extend_from_slice(&opcode.to_le_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(payload.as_bytes());
-        out
-    }
-
-    #[cfg(windows)]
-    async fn read_frame(pipe: &mut NamedPipeClient) -> Result<String, String> {
-        let mut header = [0u8; 8];
-        pipe.read_exact(&mut header)
-            .await
-            .map_err(|e| e.to_string())?;
-        let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        let mut payload = vec![0u8; len];
-        pipe.read_exact(&mut payload)
-            .await
-            .map_err(|e| e.to_string())?;
-        String::from_utf8(payload).map_err(|e| e.to_string())
-    }
-
-    #[cfg(windows)]
-    pub async fn connect(&mut self, client_id: &str) -> Result<(), String> {
-        let mut any_pipe_opened = false;
-        for i in 0..10 {
-            let pipe_name = format!("{}{}", PIPE_BASE, i);
-            eprintln!("[noctane:discord] Trying pipe: discord-ipc-{}", i);
-            match ClientOptions::new().open(pipe_name) {
-                Ok(mut pipe) => {
-                    any_pipe_opened = true;
-                    eprintln!("[noctane:discord] Pipe opened: discord-ipc-{}", i);
-                    let handshake = Handshake {
-                        v: 1,
-                        client_id: client_id.to_string(),
-                    };
-                    let msg = serde_json::to_string(&handshake).map_err(|e| e.to_string())?;
-                    let frame = Self::frame(0, &msg);
-                    if pipe.write_all(&frame).await.is_err() {
-                        eprintln!("[noctane:discord] Failed to write handshake to discord-ipc-{i}");
-                        continue;
-                    }
-
-                    match Self::read_frame(&mut pipe).await {
-                        Ok(text) => {
-                            eprintln!(
-                                "[noctane:discord] Received response from discord-ipc-{i}: {text}"
-                            );
-                            if let Ok(response) = serde_json::from_str::<HandshakeResponse>(&text) {
-                                if response.cmd == "DISPATCH"
-                                    && response.evt.as_deref() == Some("READY")
-                                {
-                                    self.connection = Some(pipe);
-                                    self.client_id = Some(client_id.to_string());
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        Err(_) => continue,
-                    }
+    pub async fn connect(&mut self, client_id: &str) -> Result<(), Error> {
+        let mut opened = false;
+        for path in socket_candidates() {
+            #[cfg(unix)]
+            let stream = UnixStream::connect(&path).await;
+            #[cfg(windows)]
+            let stream = ClientOptions::new().open(&path);
+            let Ok(mut stream) = stream else { continue };
+            opened = true;
+            let response = tokio::time::timeout(Duration::from_secs(2), async {
+                Self::write_frame(
+                    &mut stream,
+                    0,
+                    json!({ "v": 1, "client_id": client_id })
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await?;
+                Self::read_message(&mut stream).await
+            })
+            .await;
+            if let Ok(Ok(response)) = response {
+                if response["cmd"] == "DISPATCH" && response["evt"] == "READY" {
+                    self.connection = Some(Box::new(stream));
+                    return Ok(());
                 }
-                _ => continue,
             }
         }
-        if any_pipe_opened {
-            eprintln!("[noctane:discord] Pipe(s) opened but handshake failed - Discord may be running but not responding");
-            Err("Discord handshake failed".to_string())
+        Err(if opened {
+            "Discord handshake failed"
         } else {
-            Err("Discord not running".to_string())
+            "Discord not running"
         }
+        .into())
     }
 
-    #[cfg(not(windows))]
-    pub async fn connect(&mut self, _client_id: &str) -> Result<(), String> {
-        Err("Discord Rich Presence IPC is only supported on Windows".to_string())
-    }
-
-    #[cfg(windows)]
-    pub async fn update_activity(&mut self, activity: &serde_json::Value) -> Result<(), String> {
-        let Some(ref mut pipe) = self.connection else {
-            return Err("Not connected to Discord".to_string());
-        };
-
-        let payload = serde_json::json!({
-            "v": 1,
+    pub async fn update_activity(&mut self, activity: &Value) -> Result<(), Error> {
+        let stream = self.connection.as_mut().ok_or("Discord is disconnected.")?;
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let body = json!({
             "cmd": "SET_ACTIVITY",
-            "nonce": uuid::Uuid::new_v4().to_string(),
-            "args": {
-                "pid": std::process::id(),
-                "activity": activity
+            "nonce": nonce,
+            "args": { "pid": std::process::id(), "activity": activity }
+        })
+        .to_string();
+        let response = tokio::time::timeout(Duration::from_secs(2), async {
+            Self::write_frame(&mut **stream, 1, body.as_bytes()).await?;
+            loop {
+                let message = Self::read_message(&mut **stream).await?;
+                if message["nonce"] == nonce {
+                    return Ok::<_, Error>(message);
+                }
             }
-        });
-
-        let msg = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-        let frame = Self::frame(1, &msg);
-        pipe.write_all(&frame)
-            .await
-            .map_err(|_| "Failed to send activity".to_string())?;
-        let _ = Self::read_frame(pipe).await;
-        Ok(())
-    }
-
-    #[cfg(not(windows))]
-    pub async fn update_activity(&mut self, _activity: &serde_json::Value) -> Result<(), String> {
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    pub async fn clear(&mut self) -> Result<(), String> {
-        eprintln!("[noctane:discord] Clearing Discord presence");
-        if let Some(ref mut pipe) = self.connection {
-            let payload = serde_json::json!({
-                "v": 1,
-                "cmd": "SET_ACTIVITY",
-                "nonce": uuid::Uuid::new_v4().to_string(),
-                "args": { "pid": std::process::id() }
-            });
-            let msg = serde_json::to_string(&payload).unwrap_or_default();
-            let frame = Self::frame(1, &msg);
-            let _ = pipe.write_all(&frame).await;
-            let _ = Self::read_frame(pipe).await;
+        })
+        .await;
+        match response {
+            Ok(Ok(message)) if message["evt"] == "ERROR" => {
+                let reason = message["data"]["message"]
+                    .as_str()
+                    .unwrap_or("Invalid activity");
+                Err(format!("Discord rejected the activity: {reason}"))
+            }
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => {
+                self.connection = None;
+                Err(error)
+            }
+            Err(_) => {
+                self.connection = None;
+                Err("Discord did not acknowledge the activity.".into())
+            }
         }
-
-        self.connection = None;
-        self.client_id = None;
-        Ok(())
     }
 
-    #[cfg(not(windows))]
-    pub async fn clear(&mut self) -> Result<(), String> {
-        self.connection = None;
-        self.client_id = None;
-        Ok(())
+    pub async fn clear(&mut self) -> Result<(), Error> {
+        if self.connection.is_none() {
+            return Ok(());
+        }
+        self.update_activity(&Value::Null).await
     }
 
     pub fn is_connected(&self) -> bool {
         self.connection.is_some()
+    }
+}
+
+fn socket_candidates() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    return (0..10)
+        .map(|id| PathBuf::from(format!(r"\\?\pipe\discord-ipc-{id}")))
+        .collect();
+
+    #[cfg(unix)]
+    {
+        let mut dirs = Vec::new();
+        for key in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+            if let Some(path) = std::env::var_os(key).filter(|path| !path.is_empty()) {
+                let path = PathBuf::from(path);
+                if !dirs.contains(&path) {
+                    dirs.push(path);
+                }
+            }
+        }
+        let fallback = PathBuf::from("/tmp");
+        if !dirs.contains(&fallback) {
+            dirs.push(fallback);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+            dirs.push(PathBuf::from(runtime).join("app/com.discordapp.Discord"));
+        }
+        dirs.into_iter()
+            .flat_map(|dir| (0..10).map(move |id| dir.join(format!("discord-ipc-{id}"))))
+            .collect()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn discord_activity_requires_acknowledgement_and_clear_writes_null() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let joined = tokio::spawn(async move {
+            for activity in [json!({ "details": "Playing music" }), Value::Null] {
+                let received = DiscordClient::read_message(&mut server).await.unwrap();
+                assert_eq!(received["cmd"], "SET_ACTIVITY");
+                assert_eq!(received["args"]["activity"], activity);
+                let body = json!({ "cmd": "SET_ACTIVITY", "nonce": received["nonce"] });
+                DiscordClient::write_frame(&mut server, 1, body.to_string().as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut ipc = DiscordClient {
+            connection: Some(Box::new(client)),
+        };
+        ipc.update_activity(&json!({ "details": "Playing music" }))
+            .await
+            .unwrap();
+        ipc.clear().await.unwrap();
+        joined.await.unwrap();
     }
 }

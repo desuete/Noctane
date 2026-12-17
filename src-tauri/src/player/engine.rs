@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use crate::settings::AudioQuality;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter};
@@ -560,6 +561,7 @@ pub struct Engine {
     path: PathBuf,
     yt_dlp: Option<PathBuf>,
     yt_dlp_cache: Arc<YtDlpStreamCache>,
+    data_saver_cache: Arc<YtDlpStreamCache>,
     playback_selection: StdMutex<PlaybackSelection>,
     app: AppEmitter,
     shared: Arc<Shared>,
@@ -575,6 +577,13 @@ pub struct Engine {
     ensure_calls: Arc<AtomicU64>,
     #[cfg(test)]
     test_pinned_pre_send_error: StdMutex<Option<String>>,
+}
+
+struct PlaybackSource<'a> {
+    target: Target,
+    headers: &'a [(String, String)],
+    cached_blob: Option<PathBuf>,
+    quality: AudioQuality,
 }
 
 type StreamResult = Result<Arc<ResolvedStream>, Failure>;
@@ -603,8 +612,11 @@ impl ExtractionFlight {
 #[cfg(test)]
 type TestExtraction = Arc<dyn Fn(String, ExtractionMode) -> Result<String, String> + Send + Sync>;
 
+const MAX_CACHED_STREAM_URLS: usize = 256;
+
 /// Shares fresh media URLs and coalesces concurrent yt-dlp extractions by video.
 struct YtDlpStreamCache {
+    quality: AudioQuality,
     cache: StdMutex<HashMap<String, Arc<ResolvedStream>>>,
     ttl: Duration,
     in_flight: StdMutex<HashMap<String, ExtractionFlight>>,
@@ -619,6 +631,7 @@ struct YtDlpStreamCache {
 impl YtDlpStreamCache {
     fn new(prefetch_permits: usize) -> Self {
         Self {
+            quality: AudioQuality::BestAvailable,
             cache: StdMutex::new(HashMap::new()),
             ttl: Duration::from_secs(600),
             in_flight: StdMutex::new(HashMap::new()),
@@ -650,6 +663,21 @@ impl YtDlpStreamCache {
         cache.remove(video_id);
         log_stream_failure("cache", Failure::Expired, 0, None, None);
         None
+    }
+
+    fn remember(&self, video_id: String, stream: Arc<ResolvedStream>) {
+        let mut cache = self.cache.lock().unwrap();
+        if cache.len() >= MAX_CACHED_STREAM_URLS && !cache.contains_key(&video_id) {
+            cache.retain(|_, entry| entry.is_fresh());
+            if cache.len() >= MAX_CACHED_STREAM_URLS {
+                if let Some(expiring) = cache.iter().min_by_key(|(_, entry)| entry.cached_until)
+                    .map(|(key, _)| key.clone())
+                {
+                    cache.remove(&expiring);
+                }
+            }
+        }
+        cache.insert(video_id, stream);
     }
 
     fn invalidate(&self, video_id: &str, rejected: &Arc<ResolvedStream>) {
@@ -753,7 +781,8 @@ impl YtDlpStreamCache {
             "%(.{url,http_headers,available_at})j",
             "--extractor-args",
             extractor_args,
-            "--format=bestaudio",
+            "--format",
+            self.quality.selector(),
             "--no-playlist",
             "--skip-download",
             "--no-warnings",
@@ -987,10 +1016,7 @@ impl YtDlpStreamCache {
             Arc::new(stream)
         });
         if let Ok(stream) = &result {
-            self.cache
-                .lock()
-                .unwrap()
-                .insert(video_id.clone(), Arc::clone(stream));
+            self.remember(video_id.clone(), Arc::clone(stream));
         }
         let extract_event = if result.is_ok() {
             "yt-dlp extraction completed"
@@ -1270,12 +1296,28 @@ impl Engine {
                 }
             });
         }
-        Engine {
+        let data_saver_cache = Arc::new(YtDlpStreamCache {
+            quality: AudioQuality::DataSaver,
+            ..YtDlpStreamCache::new(1)
+        });
+        Self::with_caches(AppEmitter::Real(app), path, yt_dlp, yt_dlp_cache, data_saver_cache, cached_use)
+    }
+
+    fn with_caches(
+        app: AppEmitter,
+        path: PathBuf,
+        yt_dlp: Option<PathBuf>,
+        yt_dlp_cache: Arc<YtDlpStreamCache>,
+        data_saver_cache: Arc<YtDlpStreamCache>,
+        cached_use: Option<CachedUseTracker>,
+    ) -> Self {
+        Self {
             path,
             yt_dlp,
             yt_dlp_cache,
+            data_saver_cache,
             playback_selection: StdMutex::default(),
-            app: AppEmitter::Real(app),
+            app,
             shared: Arc::new(Shared {
                 generation: AtomicU64::new(0),
                 active: StdMutex::new(ActivePlayback::default()),
@@ -1299,6 +1341,102 @@ impl Engine {
             #[cfg(test)]
             test_pinned_pre_send_error: StdMutex::new(None),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn sibling(&self, cached_use: Option<CachedUseTracker>) -> Self {
+        Self::with_caches(
+            self.app.clone(), self.path.clone(), self.yt_dlp.clone(),
+            self.yt_dlp_cache.clone(), self.data_saver_cache.clone(), cached_use,
+        )
+    }
+
+    fn stream_cache(&self, quality: AudioQuality) -> &Arc<YtDlpStreamCache> {
+        match quality {
+            AudioQuality::BestAvailable => &self.yt_dlp_cache,
+            AudioQuality::DataSaver => &self.data_saver_cache,
+        }
+    }
+
+    fn quality(&self) -> Result<AudioQuality, String> {
+        use tauri::Manager;
+        let Some(app) = self.app.real() else {
+            return Ok(AudioQuality::default());
+        };
+        app.try_state::<crate::db::Db>()
+            .map(|db| crate::settings::audio_preferences(&db).map(|p| p.quality).map_err(|e| e.to_string()))
+            .unwrap_or(Ok(AudioQuality::default()))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn clock(&self, request_id: &str) -> Option<(f64, f64, Status)> {
+        let active = self.shared.snapshot_active();
+        if active.playback_op_id.as_deref() != Some(request_id)
+            || active.entry.is_none()
+            || active.id.generation != self.shared.generation.load(Ordering::SeqCst)
+            || !self.shared.alive.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        let props = self.shared.props.lock().unwrap();
+        let (generation, status) = props.status?;
+        (generation == active.id.generation && props.duration > 0.0)
+            .then_some((props.position, props.duration, status))
+    }
+
+    pub(super) fn has_ytdlp(&self) -> bool {
+        self.yt_dlp.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn cue_command(&self, generation: u64, args: Vec<Value>) -> Result<Value, String> {
+        let session_id = self.current_live_session_id().await.ok_or_else(|| Failure::Replaced.to_string())?;
+        self.request_pinned_inner(session_id, Some(generation), args).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn cue_at_start(&self, generation: u64, request_id: &str) -> Result<f64, String> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let duration = loop {
+            if let Some((_, duration, Status::Playing)) = self.clock(request_id) {
+                break duration;
+            }
+            if self.shared.generation.load(Ordering::SeqCst) != generation
+                || tokio::time::Instant::now() >= deadline
+            {
+                return Err("The next track is not ready to cue".into());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        };
+        self.cue_command(generation, vec![json!("set_property"), json!("pause"), json!(true)]).await
+            .map_err(|error| format!("Could not pause the prepared track: {error}"))?;
+        self.cue_command(generation, vec![json!("seek"), json!(0), json!("absolute+exact")]).await
+            .map_err(|error| format!("Could not rewind the prepared track: {error}"))?;
+        loop {
+            let seeking = self.cue_command(generation, vec![json!("get_property"), json!("seeking")]).await?;
+            let position = self.cue_command(generation, vec![json!("get_property"), json!("time-pos")]).await?;
+            if seeking.as_bool() == Some(false) && position.as_f64().is_some_and(|position| position <= 0.05) {
+                return Ok(duration);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("The next track could not be cued at the beginning".into());
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn test_local_deck(path: PathBuf) -> Self {
+        Self::with_caches(
+            AppEmitter::Disabled, path, None,
+            Arc::new(YtDlpStreamCache::new(1)),
+            Arc::new(YtDlpStreamCache::new(1)), None,
+        )
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) async fn test_property(&self, name: &str) -> Value {
+        self.request(vec![json!("get_property"), json!(name)]).await.unwrap()
     }
 
     fn id(&self) -> u64 {
@@ -1400,6 +1538,21 @@ impl Engine {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
+        if let AppEmitter::Real(app) = &self.app {
+            use tauri::Manager;
+            if let Some(db) = app.try_state::<crate::db::Db>() {
+                match crate::settings::read::<crate::settings::AudioSettings>(&db, crate::settings::AUDIO_KEY) {
+                    Ok(Some(settings)) => {
+                        for (name, value) in settings.options() {
+                            let arg = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+                            command.arg(format!("--{name}={arg}"));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => eprintln!("Could not restore the mpv settings: {error}"),
+                }
+            }
+        }
         #[cfg(windows)]
         let (reader, writer, child, spawn_ms) = {
             let pipe = format!(r"\\.\pipe\noctane-mpv-{}-{}", std::process::id(), self.id());
@@ -1807,7 +1960,7 @@ impl Engine {
         self.admit_selection(selection, || self.reserve_playback())
     }
 
-    fn admit_selection<T>(
+    pub(super) fn admit_selection<T>(
         &self,
         selection: Option<PlaybackSelection>,
         reserve: impl FnOnce() -> T,
@@ -1853,6 +2006,49 @@ impl Engine {
         playback_op_id: String,
         cached_blob_for_engine: Option<PathBuf>,
     ) -> Result<u64, String> {
+        let quality = self.quality()?;
+        self.play_reserved_with_quality(generation, target, headers, volume, playback_op_id, cached_blob_for_engine, quality).await
+    }
+
+    pub(super) async fn play_reserved_with_quality(
+        &self,
+        generation: u64,
+        target: Target,
+        headers: &[(String, String)],
+        volume: f64,
+        playback_op_id: String,
+        cached_blob_for_engine: Option<PathBuf>,
+        quality: AudioQuality,
+    ) -> Result<u64, String> {
+        let source = PlaybackSource { target, headers, cached_blob: cached_blob_for_engine, quality };
+        self.load_reserved(generation, source, volume, playback_op_id, false).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn prepare_crossfade(
+        &self,
+        generation: u64,
+        source: super::crossfade::Source,
+        id: &str,
+    ) -> Result<f64, String> {
+        let source = PlaybackSource {
+            target: source.target, headers: &source.headers,
+            cached_blob: source.cached_blob, quality: source.quality,
+        };
+        self.load_reserved(generation, source, 0.0, id.into(), true).await
+            .map_err(|error| format!("Could not load the next track: {error}"))?;
+        self.cue_at_start(generation, id).await
+    }
+
+    async fn load_reserved(
+        &self,
+        generation: u64,
+        source: PlaybackSource<'_>,
+        volume: f64,
+        playback_op_id: String,
+        confirm_start: bool,
+    ) -> Result<u64, String> {
+        let PlaybackSource { target, headers, cached_blob: cached_blob_for_engine, quality } = source;
         let start = Instant::now();
         if let Some(logger) = crate::perf_logging::get() {
             logger.log(PerfEntry {
@@ -1973,7 +2169,7 @@ impl Engine {
         let (yt_dlp_resolve_ms, loadfile_ms, pause_ms) = if let Some(video_id) = youtube_video {
             // Resolve and start through the same session/generation across recovery attempts.
             match self
-                .play_youtube(playback_id, video_id, &target, &playback_op_id)
+                .play_youtube(playback_id, video_id, &target, &playback_op_id, quality)
                 .await
             {
                 Ok(timing) => timing,
@@ -1993,6 +2189,12 @@ impl Engine {
                     return Err(failure.to_string());
                 }
             }
+        } else if confirm_start {
+            let (load_ms, pause_ms, _) = self
+                .start_stream(playback_id, &target.as_arg(), headers, false)
+                .await
+                .map_err(|error| fail_cached(error.to_string(), false))?;
+            (0, load_ms, pause_ms)
         } else {
             let loadfile_start = Instant::now();
             if let Err(e) = self
@@ -2053,7 +2255,9 @@ impl Engine {
         video_id: &str,
         watch_target: &Target,
         op_id: &str,
+        quality: AudioQuality,
     ) -> Result<(u128, u128, u128), Failure> {
+        let cache = self.stream_cache(quality);
         let mut stream = None;
         let mut resolve_ms = 0;
         let mut retried = false;
@@ -2072,7 +2276,7 @@ impl Engine {
                         ExtractionMode::Unchecked
                     };
                     let resolve =
-                        self.yt_dlp_cache
+                        cache
                             .resolve_with_timing(video_id, yt_dlp.clone(), mode);
                     let resolved = tokio::select! {
                         biased;
@@ -2133,6 +2337,7 @@ impl Engine {
                 }
                 Some(_) => Err(Failure::Expired),
                 // On installations without an app-discovered executable, allow mpv's configured hook.
+                None if quality == AudioQuality::DataSaver => return Err(Failure::Executable),
                 None => {
                     self.start_stream(id, &watch_target.as_arg(), &[], false)
                         .await
@@ -2178,7 +2383,7 @@ impl Engine {
                 continue;
             }
             if matches!(failure, Failure::Http(403 | 404) | Failure::Expired) {
-                self.yt_dlp_cache.invalidate(video_id, rejected);
+                cache.invalidate(video_id, rejected);
                 if !refreshed {
                     refreshed = true;
                     stream = None;
@@ -2313,6 +2518,26 @@ impl Engine {
     }
 
     pub(super) async fn stop(&self, selection: Option<PlaybackSelection>) -> Result<(), String> {
+        self.stop_inner(selection, false).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn stop_deck(&self) -> Result<(), String> {
+        if let Err(error) = self.stop_inner(None, true).await {
+            // A deck whose IPC no longer answers cannot be allowed to keep mixing audio.
+            // Retire that process. The idle deck can get a fresh session on its next use.
+            let session = self.session.lock().await.take();
+            if let Some(mut session) = session {
+                session.alive.store(false, Ordering::SeqCst);
+                session.exit.request_force_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(800), session.exit.wait_finished()).await;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    async fn stop_inner(&self, selection: Option<PlaybackSelection>, require_ack: bool) -> Result<(), String> {
         // Bump the generation so a late end-of-file from the old track is ignored.
         // Keep the mpv session alive (--idle=yes) so the next play() reuses it
         // instead of spawning a new process.
@@ -2327,9 +2552,10 @@ impl Engine {
         }
         if let Some(sid) = self.current_live_session_id().await {
             // Pinned to current live session: no ensure, no redirect to replacement session.
-            let _ = self
-                .request_pinned_inner(sid, Some(next_generation), vec![json!("stop")])
-                .await;
+            let result = self.request_pinned_inner(sid, Some(next_generation), vec![json!("stop")]).await;
+            if require_ack {
+                result?;
+            }
         }
         Ok(())
     }
@@ -2348,13 +2574,14 @@ impl Engine {
         request_id: Option<String>,
         source: Option<String>,
     ) -> Result<PrefetchDisposition, String> {
+        let cache = self.stream_cache(self.quality()?);
         let request_id_log = request_id.as_deref().unwrap_or("-").to_string();
         let source_log = source.as_deref().unwrap_or("unknown").to_string();
         let correlation =
             format!("video_id={video_id} request_id={request_id_log} source={source_log}");
 
         // Already cached? Nothing to do.
-        if self.yt_dlp_cache.get(video_id).is_some() {
+        if cache.get(video_id).is_some() {
             perf_log(
                 "prefetch cache hit",
                 Some(&format!("{correlation} cache_hit=true")),
@@ -2372,7 +2599,7 @@ impl Engine {
             source.as_deref(),
             Some("visible_window" | "home_remaining" | "catalog_discovered")
         );
-        let disposition = match self.yt_dlp_cache.try_start_prefetch(
+        let disposition = match cache.try_start_prefetch(
             video_id,
             yt_dlp,
             correlation,
@@ -2432,6 +2659,36 @@ impl Engine {
         .map(|_| ())
     }
 
+    pub(crate) async fn audio_devices(&self) -> Result<Vec<crate::settings::AudioDevice>, String> {
+        let response = self.request(vec![json!("get_property"), json!("audio-device-list")]).await?;
+        serde_json::from_value(response).map_err(|error| format!("Invalid mpv device list: {error}"))
+    }
+
+    pub(crate) async fn apply_audio_settings(
+        &self,
+        old: &crate::settings::AudioSettings,
+        new: &crate::settings::AudioSettings,
+    ) -> Result<(), String> {
+        let mut applied = Vec::new();
+        for ((name, previous), (_, value)) in old.options().into_iter().zip(new.options()) {
+            if previous == value {
+                continue;
+            }
+            let property = format!("options/{name}");
+            let result = self.request(vec![json!("set_property"), json!(property), value]).await;
+            if let Err(error) = result {
+                for (property, value) in applied {
+                    if let Err(error) = self.request(vec![json!("set_property"), property, value]).await {
+                        eprintln!("Could not restore mpv option: {error}");
+                    }
+                }
+                return Err(format!("mpv rejected {name}: {error}"));
+            }
+            applied.push((json!(property), previous));
+        }
+        Ok(())
+    }
+
     pub async fn set_volume(&self, volume: f64) -> Result<(), String> {
         let sid = self
             .current_live_session_id()
@@ -2464,13 +2721,16 @@ impl Engine {
 
     /// Ends the mpv process and waits for the exit authority to reap it.
     pub async fn shutdown(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
-        // Prevent stale terminal/event handling from mutating post-shutdown state.
-        self.shared.clear_active_playback();
+        self.shutdown_deck().await;
         #[cfg(target_os = "linux")]
         if let Some(worker) = &self.yt_dlp_cache.worker {
             worker.shutdown().await;
         }
+    }
+
+    pub(super) async fn shutdown_deck(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.shared.clear_active_playback();
         let taken = {
             let mut slot = self.session.lock().await;
             slot.take()
@@ -2977,6 +3237,7 @@ mod tests {
             path: PathBuf::from("mpv"),
             yt_dlp: None,
             yt_dlp_cache: Arc::new(YtDlpStreamCache::new(2)),
+            data_saver_cache: Arc::new(YtDlpStreamCache::new(1)),
             playback_selection: StdMutex::default(),
             app: AppEmitter::Disabled,
             shared: Arc::new(Shared {
@@ -4248,6 +4509,29 @@ mod tests {
     }
 
     #[cfg(test)]
+    #[test]
+    fn quality_url_caches_keep_separate_bounded_entries() {
+        let engine = test_engine();
+        let best = engine.stream_cache(AudioQuality::BestAvailable);
+        let saver = engine.stream_cache(AudioQuality::DataSaver);
+        let stream = |variant: &str, seconds| Arc::new(ResolvedStream::new(
+            ExtractedStream {
+                url: format!("https://example.test/{variant}"),
+                http_headers: Default::default(),
+                available_at: None,
+            },
+            Duration::from_secs(seconds),
+        ).unwrap());
+        best.remember("same-track".into(), stream("best", 600));
+        saver.remember("same-track".into(), stream("lowest", 30));
+        for n in 0..MAX_CACHED_STREAM_URLS {
+            saver.remember(format!("track-{n}"), stream("lowest", 600));
+        }
+        assert_eq!(saver.cache.lock().unwrap().len(), MAX_CACHED_STREAM_URLS);
+        assert!(saver.get("same-track").is_none());
+        assert_eq!(best.get("same-track").unwrap().url, "https://example.test/best");
+    }
+
     fn test_yt_dlp_cache(prefetch_permits: usize) -> Arc<YtDlpStreamCache> {
         Arc::new(YtDlpStreamCache::new(prefetch_permits))
     }

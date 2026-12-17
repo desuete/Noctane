@@ -1,5 +1,5 @@
 ﻿import { Disc3 } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { AvailabilityBadge, ProviderBadge } from "@/components/catalog/badges";
 import { AlbumArtistCredits } from "@/components/catalog/CatalogCards";
 import { CatalogNotice } from "@/components/catalog/CatalogNotice";
@@ -54,6 +54,25 @@ export function CatalogAlbumView({ provider, id }: { provider: ProviderId; id: s
     }
   }, [data, stale, loading, error, provider, id]);
 
+  // Some releases only supply credits and artwork once, at album level.
+  // Leave the cached provider response and individual guest credits intact.
+  const tracks = useMemo(() => {
+    if (!data) return [];
+    const { album } = data;
+    return data.tracks.map((track) => ({
+      ...track,
+      ...(!track.artistName && !track.artistCredits?.length && !track.artistRef && {
+        artistName: album.artistName ?? album.artistCredits?.map((credit) => credit.text).join("") ?? null,
+        artistRef: album.artistRef,
+        artistCredits: album.artistCredits,
+      }),
+      albumTitle: track.albumTitle ?? album.title,
+      albumRef: track.albumRef ?? { provider: album.provider, id: album.providerId },
+      artworkUrl: track.artworkUrl ?? album.artworkUrl,
+      releaseDate: track.releaseDate ?? album.releaseDate,
+    }));
+  }, [data]);
+
   if (error && !data) return <ErrorNotice title="Can't open this album" message={error} onRetry={reload} />;
   if (!data) return loading ? <PageScroll className="music-page"><MusicLoading label="Loading album…" detail="album" /></PageScroll> : null;
 
@@ -62,7 +81,7 @@ export function CatalogAlbumView({ provider, id }: { provider: ProviderId; id: s
     detailCache.set(cacheKey, data);
   }
 
-  const { album, tracks } = data;
+  const { album } = data;
 
   diag(
     "album.view.render",

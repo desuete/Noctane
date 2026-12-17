@@ -1,3 +1,4 @@
+import { formatNumber } from "@/utils/formatNumber";
 import { AlertTriangle, CheckCircle2, FileAudio, FolderOpen, Loader2, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
@@ -13,7 +14,7 @@ function Stat({ label, value, tone }: { label: string; value: number; tone?: "ba
       <div
         className={`text-xl font-semibold tabular-nums ${tone === "bad" && value > 0 ? "text-danger" : ""}`}
       >
-        {value.toLocaleString()}
+        {formatNumber(value)}
       </div>
       <div className="mt-0.5 text-xs text-fg-dim">{label}</div>
     </div>
@@ -123,7 +124,7 @@ export function ImportDialog() {
             <div className="flex items-center gap-2 text-fg-dim">
               <Loader2 className="h-4 w-4 animate-spin text-accent" />
               {progress
-                ? `Importing ${progress.processed.toLocaleString()} of ${progress.total.toLocaleString()} files`
+                ? `Importing ${formatNumber(progress.processed)} of ${formatNumber(progress.total)} files`
                 : "Looking for audio files…"}
             </div>
             <div className="h-1.5 overflow-hidden rounded-full bg-app">

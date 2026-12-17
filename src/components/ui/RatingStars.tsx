@@ -13,7 +13,7 @@ interface RatingStarsProps {
 
 export function RatingStars({ trackId, entityLabel = "track", currentRating, onRate, className, size = "md" }: RatingStarsProps) {
   const [hoverRating, setHoverRating] = useState<number | null>(null);
-  const displayRating = currentRating ?? hoverRating ?? 0;
+  const displayRating = hoverRating ?? currentRating ?? 0;
   const sizeClass = size === "sm" ? "h-3 w-3" : "h-4 w-4";
 
   const stars = [1, 2, 3, 4, 5];
@@ -22,6 +22,8 @@ export function RatingStars({ trackId, entityLabel = "track", currentRating, onR
     <div
       className={cn("flex items-center gap-1", className)}
       role="group"
+      data-rated={currentRating || undefined}
+      onDoubleClick={(event) => event.stopPropagation()}
       aria-label={`Rate this ${entityLabel} out of 5`}
     >
       {stars.map((star) => (

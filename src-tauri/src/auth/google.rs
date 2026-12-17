@@ -10,11 +10,9 @@
 //! OAuth tokens from the YouTube Data API are not accepted by InnerTube.
 
 use std::collections::HashMap;
-use std::io::Read;
-use std::io::Write;
-use std::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
-use async_trait::async_trait;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rand::RngCore;
 use reqwest::Client;
@@ -43,6 +41,7 @@ const KEY_ACCESS_TOKEN: &str = "google.access_token";
 const KEY_REFRESH_TOKEN: &str = "google.refresh_token";
 const KEY_ACCESS_TOKEN_EXPIRES_AT: &str = "google.access_token_expires_at";
 const KEY_GOOGLE_CLIENT_ID: &str = "google.client_id";
+const KEY_GOOGLE_CLIENT_SECRET: &str = "google.client_secret";
 const KEY_GOOGLE_ID: &str = "google.id";
 const KEY_GOOGLE_EMAIL: &str = "google.email";
 const KEY_GOOGLE_NAME: &str = "google.name";
@@ -51,9 +50,7 @@ const KEY_GOOGLE_PICTURE: &str = "google.picture";
 /// Environment variable name for the Google OAuth client ID.
 pub const ENV_GOOGLE_CLIENT_ID: &str = "NOCTANE_GOOGLE_CLIENT_ID";
 
-/// Localhost port used for the OAuth callback redirect URI.
-pub const REDIRECT_PORT: u16 = 18223;
-const REDIRECT_URI: &str = "http://localhost:18223/callback";
+const ENV_GOOGLE_CLIENT_SECRET: &str = "NOCTANE_GOOGLE_CLIENT_SECRET";
 
 /// State returned by `start_auth`: the authorization URL to open plus the PKCE
 /// code verifier that must be presented to `complete_auth`.
@@ -62,6 +59,7 @@ pub struct AuthStart {
     /// Opaque PKCE verifier. The frontend must pass this back unchanged to
     /// `complete_auth` so the authorization code can be exchanged.
     pub code_verifier: String,
+    pub redirect_uri: String,
 }
 
 /// Result of `complete_auth`: the connected Google account profile.
@@ -74,6 +72,7 @@ pub struct AuthResult {
 
 /// Status of the Google account connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GoogleAuthStatus {
     pub connected: bool,
     pub google_id: Option<String>,
@@ -104,22 +103,17 @@ struct TokenErrorResponse {
 /// User info from Google's userinfo endpoint.
 #[derive(Deserialize)]
 struct UserInfo {
+    #[serde(rename = "sub", alias = "id")]
     id: String,
     email: String,
     #[allow(dead_code)]
+    #[serde(default, alias = "email_verified")]
     verified_email: bool,
     name: Option<String>,
     given_name: Option<String>,
     family_name: Option<String>,
     picture: Option<String>,
     locale: Option<String>,
-}
-
-/// Callback request body sent by the frontend after the browser redirect.
-#[derive(Deserialize)]
-pub struct CallbackRequest {
-    pub code: String,
-    pub code_verifier: String,
 }
 
 /// Generate a PKCE code verifier: 96 random bytes encoded as base64url (no padding).
@@ -139,11 +133,12 @@ fn generate_code_challenge(code_verifier: &str) -> String {
 }
 
 /// Build the Google authorization URL.
-fn build_auth_url(client_id: &str, code_challenge: &str) -> String {
+fn build_auth_url(client_id: &str, code_challenge: &str, redirect: &str, state: &str) -> String {
     let scopes = SCOPES.join(" ");
     format!(
-        "{AUTH_URL}?client_id={client_id}&redirect_uri={redirect_uri}&response_type=code&scope={scopes}&code_challenge={code_challenge}&code_challenge_method=S256&access_type=offline&prompt=consent",
-        redirect_uri = urlencoding::encode(REDIRECT_URI),
+        "{AUTH_URL}?client_id={id}&redirect_uri={redirect_uri}&state={state}&response_type=code&scope={scopes}&code_challenge={code_challenge}&code_challenge_method=S256&access_type=offline&prompt=consent",
+        id = urlencoding::encode(client_id),
+        redirect_uri = urlencoding::encode(redirect),
         scopes = urlencoding::encode(&scopes),
     )
 }
@@ -154,13 +149,18 @@ async fn exchange_code(
     client_id: &str,
     code: &str,
     code_verifier: &str,
+    redirect_uri: &str,
+    client_secret: Option<String>,
 ) -> AppResult<TokenResponse> {
     let mut params = HashMap::new();
     params.insert("code", code.to_string());
     params.insert("client_id", client_id.to_string());
-    params.insert("redirect_uri", REDIRECT_URI.to_string());
+    params.insert("redirect_uri", redirect_uri.to_owned());
     params.insert("code_verifier", code_verifier.to_string());
     params.insert("grant_type", "authorization_code".to_string());
+    if let Some(secret) = client_secret {
+        params.insert("client_secret", secret);
+    }
 
     let response = client
         .post(TOKEN_URL)
@@ -193,11 +193,15 @@ async fn refresh_access_token(
     client: &Client,
     client_id: &str,
     refresh_token: &str,
+    client_secret: Option<String>,
 ) -> AppResult<TokenResponse> {
     let mut params = HashMap::new();
     params.insert("client_id", client_id.to_string());
     params.insert("refresh_token", refresh_token.to_string());
     params.insert("grant_type", "refresh_token".to_string());
+    if let Some(secret) = client_secret {
+        params.insert("client_secret", secret);
+    }
 
     let response = client
         .post(TOKEN_URL)
@@ -252,11 +256,20 @@ async fn fetch_user_info(client: &Client, access_token: &str) -> AppResult<UserI
 
 /// Revoke an access or refresh token with Google.
 async fn revoke_token(client: &Client, token: &str) -> AppResult<()> {
-    let _ = client
+    let response = client
         .post(REVOKE_URL)
         .form(&[("token", token)])
         .send()
-        .await;
+        .await
+        .map_err(|error| {
+            AppError::Network(format!("Could not revoke the Google token: {error}"))
+        })?;
+    if !response.status().is_success() {
+        return Err(AppError::Provider(format!(
+            "Google token revocation returned HTTP {}.",
+            response.status()
+        )));
+    }
     Ok(())
 }
 
@@ -293,24 +306,41 @@ impl GoogleAuth {
             .set_credential(KEY_GOOGLE_CLIENT_ID, Some(client_id))
     }
 
-    /// Start the OAuth flow: generate PKCE pair, return the authorization URL.
-    pub fn start_auth(&self) -> AppResult<AuthStart> {
+    pub fn set_client_secret(&self, secret: String) -> AppResult<()> {
+        self.config
+            .set_credential(KEY_GOOGLE_CLIENT_SECRET, Some(secret))
+    }
+
+    fn client_secret(&self) -> Option<String> {
+        std::env::var(ENV_GOOGLE_CLIENT_SECRET)
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| self.config.get_credential(KEY_GOOGLE_CLIENT_SECRET))
+    }
+
+    pub fn start_auth(&self, redirect_uri: String, state: &str) -> AppResult<AuthStart> {
         let client_id = self.client_id()?;
         let code_verifier = generate_code_verifier();
         let code_challenge = generate_code_challenge(&code_verifier);
-        let auth_url = build_auth_url(&client_id, &code_challenge);
+        let auth_url = build_auth_url(&client_id, &code_challenge, &redirect_uri, state);
         Ok(AuthStart {
             auth_url,
             code_verifier,
+            redirect_uri,
         })
     }
 
-    /// Complete the OAuth flow: exchange the authorization code for tokens,
-    /// fetch the user profile, and store everything securely.
-    pub async fn complete_auth(&self, req: CallbackRequest) -> AppResult<AuthResult> {
+    pub async fn complete_auth(&self, code: String, start: AuthStart) -> AppResult<AuthResult> {
         let client_id = self.client_id()?;
-        let token_response =
-            exchange_code(&self.client, &client_id, &req.code, &req.code_verifier).await?;
+        let token_response = exchange_code(
+            &self.client,
+            &client_id,
+            &code,
+            &start.code_verifier,
+            &start.redirect_uri,
+            self.client_secret(),
+        )
+        .await?;
 
         let access_token = &token_response.access_token;
         let user_info = fetch_user_info(&self.client, access_token).await?;
@@ -379,7 +409,14 @@ impl GoogleAuth {
                     if rt.is_empty() {
                         (None, None)
                     } else {
-                        match refresh_access_token(&self.client, &client_id, &rt).await {
+                        match refresh_access_token(
+                            &self.client,
+                            &client_id,
+                            &rt,
+                            self.client_secret(),
+                        )
+                        .await
+                        {
                             Ok(new_tokens) => {
                                 let new_at = new_tokens.access_token;
                                 let new_expires = chrono::Utc::now()
@@ -401,10 +438,7 @@ impl GoogleAuth {
                                 }
                                 (Some(new_at), Some(new_expires))
                             }
-                            Err(e) => {
-                                let _ = self.disconnect_inner().await;
-                                return Err(e);
-                            }
+                            Err(error) => return Err(error),
                         }
                     }
                 }
@@ -428,32 +462,34 @@ impl GoogleAuth {
     }
 
     async fn disconnect_inner(&self) -> AppResult<()> {
-        // Revoke the refresh token if we have one (revoking refresh token also revokes access token).
-        if let Some(rt) = self.config.get_credential(KEY_REFRESH_TOKEN) {
-            if !rt.is_empty() {
-                let _ = revoke_token(&self.client, &rt).await;
-            }
-        } else if let Some(at) = self.config.get_credential(KEY_ACCESS_TOKEN) {
-            if !at.is_empty() {
-                let _ = revoke_token(&self.client, &at).await;
+        let token = self
+            .config
+            .get_credential(KEY_REFRESH_TOKEN)
+            .or_else(|| self.config.get_credential(KEY_ACCESS_TOKEN));
+        let mut errors = Vec::new();
+        if let Some(token) = token {
+            if let Err(error) = revoke_token(&self.client, &token).await {
+                errors.push(error.to_string());
             }
         }
-
-        // Clear all stored credentials.
         for key in [
             KEY_ACCESS_TOKEN,
             KEY_REFRESH_TOKEN,
             KEY_ACCESS_TOKEN_EXPIRES_AT,
-            KEY_GOOGLE_CLIENT_ID,
             KEY_GOOGLE_ID,
             KEY_GOOGLE_EMAIL,
             KEY_GOOGLE_NAME,
             KEY_GOOGLE_PICTURE,
         ] {
-            let _ = self.config.set_credential(key, None);
+            if let Err(error) = self.config.set_credential(key, None) {
+                errors.push(error.to_string());
+            }
         }
-
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(AppError::Provider(errors.join(" ")))
+        }
     }
 
     /// Get a valid access token, refreshing if necessary. Returns None if not connected.
@@ -467,80 +503,68 @@ impl GoogleAuth {
     }
 }
 
-/// Trait for making a local HTTP server available to capture the OAuth callback.
-/// This is abstracted so tests can provide a mock.
-#[async_trait]
-pub trait CallbackServer: Send + Sync {
-    /// Wait for the OAuth callback and return the authorization code.
-    async fn wait_for_code(&self) -> AppResult<String>;
+pub fn oauth_state() -> String {
+    generate_code_verifier()
 }
 
-/// A real localhost HTTP server that captures the Google OAuth callback.
-pub struct LocalhostCallbackServer {
-    port: u16,
+pub async fn receive_code(listener: TcpListener, state: &str) -> AppResult<String> {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            let (mut stream, _) = listener.accept().await?;
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut buf = [0; 8192];
+                let mut read = 0;
+                loop {
+                    let bytes = stream.read(&mut buf[read..]).await?;
+                    if bytes == 0 { return Ok::<_, std::io::Error>(None); }
+                    read += bytes;
+                    if buf[..read].contains(&b'\n') || read == buf.len() { break; }
+                }
+                Ok(callback_code(&String::from_utf8_lossy(&buf[..read]), state))
+            }).await;
+            let response = match result {
+                Ok(Ok(Some(result))) => result,
+                _ => continue,
+            };
+            let message = if response.is_ok() {
+                "Google responded. Return to Noctane to finish signing in."
+            } else {
+                "Google sign-in was not completed. Return to Noctane for details."
+            };
+            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{message}", message.len());
+            let _ = tokio::time::timeout(Duration::from_secs(1), stream.write_all(reply.as_bytes())).await;
+            return response;
+        }
+    }).await.map_err(|_| AppError::Provider("Google sign-in timed out. Start a new connection.".into()))?
 }
 
-impl LocalhostCallbackServer {
-    pub fn new(port: u16) -> Self {
-        Self { port }
-    }
-}
-
-#[async_trait]
-impl CallbackServer for LocalhostCallbackServer {
-    async fn wait_for_code(&self) -> AppResult<String> {
-        let listener = TcpListener::bind(("127.0.0.1", self.port)).map_err(|e| {
-            AppError::Provider(format!(
-                "Could not bind OAuth callback port {}: {e}",
-                self.port
-            ))
-        })?;
-
-        // Accept one connection, read the request, extract the code from the query string.
-        let (mut stream, _) = listener
-            .accept()
-            .map_err(|e| AppError::Provider(format!("OAuth callback accept failed: {e}")))?;
-
-        let mut buf = [0u8; 4096];
-        let n = stream
-            .read(&mut buf)
-            .map_err(|e| AppError::Provider(format!("OAuth callback read failed: {e}")))?;
-
-        let request = String::from_utf8_lossy(&buf[..n]);
-        let code = extract_code_from_request(&request).ok_or_else(|| {
-            AppError::Provider("OAuth callback did not contain an authorization code".to_string())
-        })?;
-
-        // Send a simple success page back to the browser.
-        let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n\
-            <html><body><h1>Noctane: Google account connected</h1>\
-            <p>You can close this window and return to Noctane.</p>\
-            </body></html>";
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
-
-        Ok(code)
-    }
-}
-
-fn extract_code_from_request(request: &str) -> Option<String> {
-    // Parse the GET /callback?code=XYZ line.
-    let first_line = request.lines().next()?;
-    let parts: Vec<&str> = first_line.split_whitespace().collect();
-    if parts.len() < 2 {
+fn callback_code(request: &str, expected_state: &str) -> Option<AppResult<String>> {
+    let path = request
+        .lines()
+        .next()?
+        .strip_prefix("GET ")?
+        .split_whitespace()
+        .next()?;
+    let (path, query) = path.split_once('?')?;
+    if path != "/callback" {
         return None;
     }
-    let path = parts[1];
-    let (_, query) = path.split_once('?')?;
-    for param in query.split('&') {
-        let mut kv = param.splitn(2, '=');
-        let key = kv.next()?;
-        let value = kv.next()?;
-        if key == "code" {
-            return Some(urlencoding::decode(value).ok()?.to_string());
-        }
+    let params: HashMap<_, _> = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .collect();
+    if params.get("state").copied() != Some(expected_state) {
+        return None;
     }
-    None
+    Some(
+        params
+            .get("code")
+            .and_then(|code| urlencoding::decode(code).ok())
+            .filter(|code| !code.is_empty())
+            .map(|code| code.into_owned())
+            .ok_or_else(|| AppError::Provider("Google did not authorize this sign-in.".into())),
+    )
 }
 
 #[cfg(test)]
@@ -565,10 +589,16 @@ mod tests {
 
     #[test]
     fn builds_auth_url_with_required_params() {
-        let url = build_auth_url("test_client_id", "test_challenge");
+        let url = build_auth_url(
+            "test_client_id",
+            "test_challenge",
+            "http://127.0.0.1:1234/callback",
+            "example-state",
+        );
         assert!(url.contains(AUTH_URL));
         assert!(url.contains("client_id=test_client_id"));
         assert!(url.contains("redirect_uri="));
+        assert!(url.contains("state=example-state"));
         assert!(url.contains("response_type=code"));
         assert!(url.contains("scope="));
         assert!(url.contains("code_challenge=test_challenge"));
@@ -578,18 +608,18 @@ mod tests {
     }
 
     #[test]
-    fn extracts_code_from_callback_request() {
-        let request =
-            "GET /callback?code=4%2F0Ax4XwAbcdef HTTP/1.1\r\nHost: localhost:18223\r\n\r\n";
+    fn rejects_callbacks_with_the_wrong_state() {
+        let request = "GET /callback?code=4%2F0Ax4XwAbcdef&state=xyz HTTP/1.1\r\n";
         assert_eq!(
-            extract_code_from_request(request),
-            Some("4/0Ax4XwAbcdef".to_string())
+            callback_code(request, "xyz").unwrap().unwrap(),
+            "4/0Ax4XwAbcdef"
         );
-
-        let no_code = "GET /callback?state=xyz HTTP/1.1\r\nHost: localhost:18223\r\n\r\n";
-        assert_eq!(extract_code_from_request(no_code), None);
-
-        let empty = "GET / HTTP/1.1\r\nHost: localhost:18223\r\n\r\n";
-        assert_eq!(extract_code_from_request(empty), None);
+        assert!(callback_code(request, "other").is_none());
+        assert!(callback_code(
+            "GET /callback?state=xyz&error=access_denied HTTP/1.1",
+            "xyz"
+        )
+        .unwrap()
+        .is_err());
     }
 }

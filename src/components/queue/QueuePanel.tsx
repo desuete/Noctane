@@ -44,7 +44,6 @@ export function QueuePanel({ onNavigate, showTransport }: { onNavigate: () => vo
       <div className="queue-content">
         {current && (
           <div className="queue-current" aria-current="true">
-            <GripVertical className="queue-grip" size={17} aria-hidden="true" />
             <Artwork src={current.artworkSrc} kind="track" className="queue-cover" />
             <div className="queue-track-copy">
               <div className="queue-track-title" title={current.title}>{current.title}</div>
@@ -65,6 +64,7 @@ export function QueuePanel({ onNavigate, showTransport }: { onNavigate: () => vo
                 <li
                   key={`${track.id}:${occurrence}`}
                   className="queue-row"
+                  onAnimationEnd={(event) => event.currentTarget.classList.remove("queue-moved")}
                   draggable
                   onDragStart={(event) => {
                     event.dataTransfer.setData("application/x-noctane-track-index", String(globalIndex));
@@ -89,7 +89,11 @@ export function QueuePanel({ onNavigate, showTransport }: { onNavigate: () => vo
                   <div className="queue-row-actions">
                     <ControlButton label={`Move ${track.title} up`} disabled={i === 0} onClick={() => moveTrack(globalIndex, globalIndex - 1)}><ArrowUp size={14} aria-hidden="true" /></ControlButton>
                     <ControlButton label={`Move ${track.title} down`} disabled={i === upcoming.length - 1} onClick={() => moveTrack(globalIndex, globalIndex + 1)}><ArrowDown size={14} aria-hidden="true" /></ControlButton>
-                    <ControlButton label={`Remove ${track.title}`} onClick={() => removeTrack(globalIndex)}><X size={15} aria-hidden="true" /></ControlButton>
+                    <ControlButton label={`Remove ${track.title}`} onClick={(event) => {
+                      const row = event.currentTarget.closest(".queue-row");
+                      row?.nextElementSibling?.classList.add("queue-moved");
+                      removeTrack(globalIndex);
+                    }}><X size={15} aria-hidden="true" /></ControlButton>
                   </div>
                 </li>
               );

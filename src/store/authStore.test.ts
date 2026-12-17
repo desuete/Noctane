@@ -10,11 +10,13 @@ import {
 
 vi.mock("@/services/supabaseApi", () => ({
   supabaseApi: {
-    setConfig: vi.fn(),
     signUp: vi.fn(),
     signIn: vi.fn(),
     signOut: vi.fn(),
     status: vi.fn(),
+    signInWithDiscord: vi.fn(),
+    authProgress: vi.fn(),
+    cancelDiscord: vi.fn(),
   },
 }));
 
@@ -24,6 +26,9 @@ function resetStore() {
   useAuthStore.setState({
     initialized: false,
     loading: false,
+    discordWorking: false,
+    discordPendingUntil: null,
+    discordError: null,
     session_status: "not_configured",
     user: null,
     error: null,
@@ -55,17 +60,48 @@ describe("authStore initialization", () => {
     expect(user).toEqual({ userId: "user-123", email: "user@example.com", name: "Test User" });
   });
 
-  it("handles Supabase unavailable without crashing", async () => {
-    mockedSupabaseApi.status.mockRejectedValue(new Error("Connection refused"));
+  it("reports a keyring error without classifying the session as missing", async () => {
+    mockedSupabaseApi.status.mockRejectedValue(new Error("System keyring is unavailable"));
 
     await useAuthStore.getState().initialize();
 
     const { session_status, user, initialized, error } = useAuthStore.getState();
-    expect(session_status).toBe("stored_session_offline");
-    expect(isStoredSessionOffline(session_status)).toBe(true);
+    expect(session_status).toBe("restore_failed");
     expect(initialized).toBe(true);
     expect(user).toBeNull();
-    expect(error).toBe("Connection refused");
+    expect(error).toBe("System keyring is unavailable");
+  });
+
+  it("restores a saved offline session when a later status check succeeds", async () => {
+    mockedSupabaseApi.status.mockResolvedValueOnce({
+      session_status: "stored_session_offline", user_id: null, email: null, name: null, expires_at: null,
+    }).mockResolvedValueOnce({
+      session_status: "authenticated_online", user_id: "restored", email: "fixture@example.test",
+      name: "Listener", expires_at: 1700000000,
+    });
+    await useAuthStore.getState().initialize();
+    expect(isStoredSessionOffline(useAuthStore.getState().session_status)).toBe(true);
+    expect(useAuthStore.getState().user).toBeNull();
+
+    await useAuthStore.getState().refreshStatus();
+    expect(useAuthStore.getState().user?.userId).toBe("restored");
+  });
+
+  it("ignores an older NoSession result after Discord sign-in completes", async () => {
+    let finish!: (status: SupabaseStatusResponse) => void;
+    mockedSupabaseApi.status.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    const restore = useAuthStore.getState().initialize();
+    mockedSupabaseApi.authProgress.mockResolvedValue({
+      pending_until: null, error: null, session: {
+        session_status: "authenticated_online", user_id: "discord-user", email: "fixture@example.test",
+        name: "Listener", expires_at: 1700000000,
+      },
+    });
+    await useAuthStore.getState().syncAuthCallbacks();
+    finish({ session_status: "no_session", user_id: null, email: null, name: null, expires_at: null });
+    await restore;
+    expect(useAuthStore.getState().user?.userId).toBe("discord-user");
+    expect(useAuthStore.getState().loading).toBe(false);
   });
 
   it("does not re-initialize when already initialized", async () => {
@@ -186,7 +222,7 @@ describe("authStore sign-up", () => {
 
     await useAuthStore.getState().signUp("newuser@example.com", "password123", "New User");
 
-    expect(mockedSupabaseApi.signUp).toHaveBeenCalledWith("newuser@example.com", "password123");
+    expect(mockedSupabaseApi.signUp).toHaveBeenCalledWith("newuser@example.com", "password123", "New User");
     const { session_status, user } = useAuthStore.getState();
     expect(isAuthenticatedOnline(session_status)).toBe(true);
     expect(user).toEqual({ userId: "user-456", email: "newuser@example.com", name: "New User" });
@@ -244,6 +280,7 @@ describe("authStore sign-out", () => {
 
   it("sign-out failure sets error", async () => {
     mockedSupabaseApi.signOut.mockRejectedValue(new Error("Network error"));
+    mockedSupabaseApi.status.mockResolvedValue({ session_status: "no_session", user_id: null, email: null, name: null, expires_at: null });
 
     await useAuthStore.getState().signOut();
 
@@ -270,5 +307,80 @@ describe("authStore sign-out", () => {
     await p2;
 
     expect(mockedSupabaseApi.signOut).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Discord sign-in", () => {
+  it("waits for the backend session and ignores another sign-in click while pending", async () => {
+    const pending = { pending_until: 1_900_000_000, error: null, session: null };
+    mockedSupabaseApi.authProgress.mockResolvedValueOnce(pending);
+    await useAuthStore.getState().signInWithDiscord();
+    expect(useAuthStore.getState().discordPendingUntil).toBe(pending.pending_until);
+    expect(useAuthStore.getState().user).toBeNull();
+    await useAuthStore.getState().signInWithDiscord();
+    expect(mockedSupabaseApi.signInWithDiscord).toHaveBeenCalledTimes(1);
+
+    mockedSupabaseApi.authProgress.mockResolvedValueOnce({
+      pending_until: null,
+      error: null,
+      session: {
+        session_status: "authenticated_online",
+        user_id: "discord-user",
+        email: "listener@example.test",
+        name: "Listener",
+        avatar_url: "https://cdn.discordapp.com/avatar.png",
+        expires_at: 1_900_003_600,
+      },
+    });
+    await useAuthStore.getState().syncAuthCallbacks();
+    expect(useAuthStore.getState().discordPendingUntil).toBeNull();
+    expect(useAuthStore.getState().user).toMatchObject({
+      userId: "discord-user", name: "Listener", avatarUrl: "https://cdn.discordapp.com/avatar.png",
+    });
+  });
+
+  it("keeps a denied callback unauthenticated and supports cancelling the pending attempt", async () => {
+    mockedSupabaseApi.authProgress.mockResolvedValueOnce({
+      pending_until: 1_900_000_000, error: "Discord sign-in was denied or cancelled.", session: null,
+    }).mockResolvedValueOnce({ pending_until: null, error: null, session: null });
+    await useAuthStore.getState().syncAuthCallbacks();
+    expect(useAuthStore.getState().discordError).toContain("denied");
+    expect(useAuthStore.getState().user).toBeNull();
+
+    await useAuthStore.getState().cancelDiscord();
+    expect(mockedSupabaseApi.cancelDiscord).toHaveBeenCalledTimes(1);
+    expect(useAuthStore.getState().discordPendingUntil).toBeNull();
+    expect(useAuthStore.getState().discordError).toBeNull();
+  });
+});
+
+describe("email confirmation", () => {
+  it("keeps the confirmed session when the original signup response arrives later", async () => {
+    let finish!: (result: SupabaseAuthResult) => void;
+    mockedSupabaseApi.signUp.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    const signup = useAuthStore.getState().signUp("listener@example.test", "FixturePass!");
+    mockedSupabaseApi.authProgress.mockResolvedValue({
+      pending_until: null, error: null, session: null,
+      email_confirmation: { error: null, session: {
+        session_status: "authenticated_online", user_id: "email-user", email: "listener@example.test",
+        name: "Listener", expires_at: 1700000000,
+      } },
+    });
+    await useAuthStore.getState().syncAuthCallbacks();
+    finish({ connected: false, user_id: "email-user", email: "listener@example.test", name: null });
+    await signup;
+    expect(useAuthStore.getState().user?.userId).toBe("email-user");
+    expect(useAuthStore.getState().loading).toBe(false);
+  });
+
+  it("keeps expired email links separate from a pending Discord sign-in", async () => {
+    mockedSupabaseApi.authProgress.mockResolvedValue({
+      pending_until: 1_900_000_000, error: null, session: null,
+      email_confirmation: { error: "The link expired.", session: null },
+    });
+    await useAuthStore.getState().syncAuthCallbacks();
+    expect(useAuthStore.getState().discordPendingUntil).toBe(1_900_000_000);
+    expect(useAuthStore.getState().discordError).toBeNull();
+    expect(useAuthStore.getState().user).toBeNull();
   });
 });

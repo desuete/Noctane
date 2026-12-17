@@ -24,3 +24,7 @@ export function artworkLogOpen(): Promise<string> {
 export function perfLogExport(): Promise<string> {
   return invoke<string>("perf_log_export");
 }
+
+export function perfLogOpenFolder(): Promise<string> {
+  return invoke<string>("perf_log_open_folder");
+}

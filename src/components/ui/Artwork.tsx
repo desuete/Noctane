@@ -22,6 +22,7 @@ interface Props {
   src?: string | null;
   kind: ArtworkKind;
   className?: string;
+  glow?: boolean;
 }
 
 interface ArtworkState {
@@ -30,7 +31,7 @@ interface ArtworkState {
   loading: boolean;
 }
 
-export function Artwork({ path, src: urlProp, kind, className }: Props) {
+export function Artwork({ path, src: urlProp, kind, className, glow }: Props) {
   const Icon = PLACEHOLDER_ICONS[kind];
 
   const assetSource = urlProp && /^(?:asset:\/\/localhost\/|https?:\/\/asset\.localhost\/)/i.test(urlProp) ? urlProp : null;
@@ -171,9 +172,11 @@ export function Artwork({ path, src: urlProp, kind, className }: Props) {
   }, [localDisplayUrl, remoteSource, loadImage]);
 
   const showImage = state.loaded && !state.failed;
+  const glowSrc = glow && showImage ? resolvedSource : null;
 
   return (
-    <div className={cn("flex shrink-0 items-center justify-center overflow-hidden bg-elevated text-fg-faint", kind === "artist" ? "rounded-full" : "rounded-media", className)}>
+    <div className={cn("flex shrink-0 items-center justify-center overflow-hidden bg-elevated text-fg-faint", kind === "artist" ? "rounded-full" : "rounded-media", className)} data-artwork-glow={glowSrc ? "" : undefined}>
+      {glowSrc && <span className="artwork-glow" aria-hidden="true" style={{ backgroundImage: `url(${JSON.stringify(glowSrc)})` }} />}
       {showImage ? (
         <img
           ref={imgRef}
@@ -195,7 +198,7 @@ export function Artwork({ path, src: urlProp, kind, className }: Props) {
       ) : (
         <div className="flex h-full w-full items-center justify-center">
           {state.loading ? (
-            <div className="h-2/5 w-2/5 rounded-full bg-hover" />
+            <div className="artwork-loading h-full w-full bg-hover" />
           ) : (
             <Icon className="h-2/5 w-2/5" strokeWidth={1.5} />
           )}

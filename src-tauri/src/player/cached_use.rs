@@ -1805,7 +1805,7 @@ mod tests {
             Ok(())
         }).unwrap();
 
-        crate::audio_cache::set_cache_limit_bytes(&db, 0).unwrap(); // force eviction attempt
+        crate::audio_cache::set_cache_limit_bytes(&db, 1).unwrap(); // force eviction attempt
         let reg = ActiveUseRegistry::new();
         let reg1 = reg.clone();
         let paths1 = paths.clone();
@@ -2051,7 +2051,7 @@ mod tests {
             )?;
             Ok(())
         }).unwrap();
-        crate::audio_cache::set_cache_limit_bytes(&db, 0).unwrap();
+        crate::audio_cache::set_cache_limit_bytes(&db, 1).unwrap();
         let reg = ActiveUseRegistry::new();
         let removed =
             crate::audio_cache::enforce_cache_limit_with_stats(&db, &paths, &reg).unwrap();
@@ -2237,7 +2237,7 @@ mod tests {
         .unwrap();
         let reg = ActiveUseRegistry::new();
         reg.register(&paths, &p_active).unwrap();
-        crate::audio_cache::set_cache_limit_bytes(&db, 0).unwrap(); // force eviction
+        crate::audio_cache::set_cache_limit_bytes(&db, 1).unwrap(); // force eviction
         let removed =
             crate::audio_cache::enforce_cache_limit_with_stats(&db, &paths, &reg).unwrap();
         assert_eq!(

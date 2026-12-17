@@ -21,7 +21,7 @@ interface Props {
 /** Scrolling list that only renders the rows in view, so large libraries stay fast. */
 export function VirtualTrackList({ tracks, sort, onSort, presentation, label }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
+  const [firstRow, setFirstRow] = useState(0);
   const [viewport, setViewport] = useState(600);
 
   useEffect(() => {
@@ -37,18 +37,18 @@ export function VirtualTrackList({ tracks, sort, onSort, presentation, label }: 
   // A new ordering or result set starts from the top.
   useEffect(() => {
     ref.current?.scrollTo({ top: 0 });
-    setScrollTop(0);
+    setFirstRow(0);
   }, [sort?.key, sort?.dir, tracks.length]);
 
-  const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
-  const end = Math.min(tracks.length, Math.ceil((scrollTop + viewport) / ROW_HEIGHT) + OVERSCAN);
+  const start = Math.max(0, firstRow - OVERSCAN);
+  const end = Math.min(tracks.length, firstRow + Math.ceil(viewport / ROW_HEIGHT) + 1 + OVERSCAN);
 
   return (
     <div
       ref={ref}
       role="table"
       aria-label={label}
-      onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+      onScroll={(e) => setFirstRow(Math.floor(e.currentTarget.scrollTop / ROW_HEIGHT))}
       className={cn("min-h-0 flex-1 overflow-y-auto px-8 pb-4", presentation && "music-track-list collection-virtual-list")}
     >
       <TrackListHeader columns={LIBRARY_COLUMNS} sort={sort} onSort={onSort} presentation={presentation} />

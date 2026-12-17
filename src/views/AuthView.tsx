@@ -23,6 +23,14 @@ const GOOGLE_SVG = (
   </svg>
 );
 
+function DiscordIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" className="h-5 w-5">
+      <path d="M20.32 4.37a19.8 19.8 0 0 0-4.89-1.52.07.07 0 0 0-.08.04c-.21.37-.43.83-.59 1.21a18.2 18.2 0 0 0-5.5 0c-.16-.39-.39-.84-.6-1.21a.08.08 0 0 0-.08-.04 19.7 19.7 0 0 0-4.9 1.52.08.08 0 0 0-.03.03C.53 9.07-.33 13.62.09 18.12c0 .03.02.05.03.06 2.05 1.5 4.04 2.42 6 3.03.03.01.06 0 .08-.03.46-.64.88-1.31 1.23-2.02a.08.08 0 0 0-.04-.1 13 13 0 0 1-1.87-.9.08.08 0 0 1-.01-.13l.37-.29a.07.07 0 0 1 .08-.01c3.93 1.8 8.19 1.8 12.07 0a.07.07 0 0 1 .08.01c.12.1.25.2.38.29a.08.08 0 0 1-.01.13c-.6.35-1.22.65-1.87.89a.08.08 0 0 0-.04.11c.36.71.77 1.38 1.23 2.02.02.03.05.04.08.03 1.96-.61 3.94-1.52 6-3.03.02-.01.03-.03.03-.06.5-5.2-.84-9.71-3.55-13.72a.08.08 0 0 0-.04-.03ZM8.02 15.38c-1.18 0-2.15-1.08-2.15-2.41 0-1.34.95-2.42 2.15-2.42 1.22 0 2.17 1.09 2.16 2.42 0 1.33-.96 2.41-2.16 2.41Zm7.97 0c-1.18 0-2.16-1.08-2.16-2.41 0-1.34.96-2.42 2.16-2.42 1.21 0 2.17 1.09 2.15 2.42 0 1.33-.94 2.41-2.15 2.41Z" />
+    </svg>
+  );
+}
+
 function PasswordField({
   label,
   placeholder,
@@ -80,12 +88,25 @@ export function AuthView() {
   const [emailConfirmation, setEmailConfirmation] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
-  const { loading, error, signUp, signIn } = useAuthStore(
-    useShallow((s) => ({ loading: s.loading, error: s.error, signUp: s.signUp, signIn: s.signIn })),
+  const { loading, error, signUp, signIn, discordWorking, discordPendingUntil, discordError, signInWithDiscord, cancelDiscord } = useAuthStore(
+    useShallow((s) => ({
+      loading: s.loading,
+      error: s.error,
+      signUp: s.signUp,
+      signIn: s.signIn,
+      discordWorking: s.discordWorking,
+      discordError: s.discordError,
+      discordPendingUntil: s.discordPendingUntil,
+      signInWithDiscord: s.signInWithDiscord,
+      cancelDiscord: s.cancelDiscord,
+    })),
   );
+
+  const signInUnavailable = useAuthStore((s) => s.initialized && s.session_status === "not_configured");
 
   const handleSubmit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
+    if (signInUnavailable) return;
     setEmailConfirmation(false);
 
     setValidationError(null);
@@ -106,10 +127,12 @@ export function AuthView() {
         if (!password) throw new Error("Enter your password.");
         await signIn(email, password);
       }
+      const { history, index, back } = useNavigationStore.getState();
+      if (history[index].page === "auth" && isAuthenticatedOnline(useAuthStore.getState().session_status)) back();
     } catch (error) {
       setValidationError(errorMessage(error));
     }
-  }, [mode, name, username, email, password, confirmPassword, signUp, signIn]);
+  }, [mode, name, username, email, password, confirmPassword, signUp, signIn, signInUnavailable]);
 
   const canSubmit =
     email &&
@@ -155,6 +178,11 @@ export function AuthView() {
             <div className="mb-4">
               <h2 className="app-page-heading mb-2">{formTitle}</h2>
               <p className="text-sm text-fg-faint">{formDesc}</p>
+              {signInUnavailable && (
+                <p role="status" className="mt-2 text-sm text-fg-dim">
+                  Account sign-in is unavailable in this build. You can still use Noctane locally.
+                </p>
+              )}
             </div>
 
             {/* Switch tabs */}
@@ -185,6 +213,30 @@ export function AuthView() {
               >
                 Log in
               </button>
+            </div>
+
+            <div className="mb-4 space-y-2">
+              <Button
+                className="h-11 w-full"
+                disabled={signInUnavailable || loading || discordWorking || !!discordPendingUntil}
+                onClick={() => {
+                  setValidationError(null);
+                  setEmailConfirmation(false);
+                  void signInWithDiscord();
+                }}
+              >
+                {discordWorking && !discordPendingUntil ? <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" /> : <DiscordIcon />}
+                Continue with Discord
+              </Button>
+              {discordError && <p role="alert" className="text-sm text-danger">{discordError}</p>}
+              {discordPendingUntil && (
+                <div className="flex items-center justify-between gap-2">
+                  <p role="status" className="text-xs text-fg-dim">
+                    {discordError ? "Cancel this attempt to try again." : "Finish signing in in your browser."}
+                  </p>
+                  <Button variant="ghost" disabled={discordWorking} onClick={() => void cancelDiscord()}>Cancel</Button>
+                </div>
+              )}
             </div>
 
             <form onSubmit={handleSubmit} className="space-y-3">
@@ -280,13 +332,13 @@ export function AuthView() {
               )}
               {emailConfirmation && (
                 <div className="text-sm text-fg-dim">
-                  Account created. Please check your email to confirm your address before signing in.
+                  Check your email and open the confirmation link on this device to return to Noctane.
                 </div>
               )}
               <Button
                 variant="primary"
                 type="submit"
-                disabled={loading || !canSubmit}
+                disabled={signInUnavailable || loading || discordWorking || !!discordPendingUntil || !canSubmit}
                 className="w-full h-11"
               >
                 {loading ? (

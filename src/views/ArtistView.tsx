@@ -19,7 +19,7 @@ import { ShareButton } from "@/components/ui/ShareButton";
 import { RatingStars } from "@/components/ui/RatingStars";
 import { useRatingStore } from "@/store/ratingStore";
 
-const POPULAR_DEFAULT = 10;
+const POPULAR_DEFAULT = 5;
 
 export function ArtistView({ id }: { id: number }) {
   return (

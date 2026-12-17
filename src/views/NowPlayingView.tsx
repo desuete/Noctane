@@ -1,5 +1,6 @@
+import { dismissSurface } from "@/components/ui/Modal";
 import { useEffect, useRef } from "react";
-import { ArrowDownRight, ListMusic, Music2 } from "lucide-react";
+import { ListMusic, Mic2, Music2, X } from "lucide-react";
 import { Artwork } from "@/components/ui/Artwork";
 import { EntityLink } from "@/components/library/EntityLink";
 import { SoundcloudAttribution } from "@/components/catalog/badges";
@@ -8,14 +9,18 @@ import { currentTrack, usePlayerStore } from "@/store/playerStore";
 import { ControlButton, ProgressBar, TransportButtons, VolumeControl } from "@/components/player/TransportControls";
 import { TrackActions } from "@/components/player/TrackActions";
 
-export function NowPlayingView({ onClose, onToggleQueue, queueOpen }: {
+export function NowPlayingView({ onClose, onToggleQueue, queueOpen, onLyrics, lyricsOpen }: {
   onClose: () => void;
   onToggleQueue: () => void;
   queueOpen: boolean;
+  onLyrics?: () => void;
+  lyricsOpen?: boolean;
 }) {
   const track = usePlayerStore(currentTrack);
   const upcoming = usePlayerStore((state) => state.queue[state.index + 1]);
   const error = usePlayerStore((s) => s.error);
+  const stage = useRef<HTMLElement>(null);
+  const dismiss = () => dismissSurface(stage.current, onClose);
   const backRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -28,16 +33,17 @@ export function NowPlayingView({ onClose, onToggleQueue, queueOpen }: {
     : null;
 
   return (
-    <section className="now-playing-view" aria-labelledby="now-playing-heading"
+    <section ref={stage} className="now-playing-view" aria-labelledby="now-playing-heading"
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.defaultPrevented) onClose();
+        if (event.key === "Escape" && !event.defaultPrevented) dismiss();
       }}>
       <div className="now-playing-stage">
         <div className="now-playing-header">
           <div>
-            <ControlButton label="Queue" expanded={queueOpen} onClick={onToggleQueue}><ListMusic size={19} aria-hidden="true" /></ControlButton>
-            <button type="button" className="transport-control" ref={backRef} onClick={onClose} aria-label="Back to browsing" title="Back to browsing">
-              <ArrowDownRight size={19} aria-hidden="true" />
+            {onLyrics && <ControlButton label="Lyrics" onClick={onLyrics} expanded={lyricsOpen}><Mic2 size={18} aria-hidden="true" /></ControlButton>}
+          <ControlButton label="Queue" expanded={queueOpen} onClick={onToggleQueue}><ListMusic size={19} aria-hidden="true" /></ControlButton>
+            <button type="button" className="transport-control" ref={backRef} onClick={dismiss} aria-label="Back to browsing" title="Back to browsing">
+              <X size={19} aria-hidden="true" />
             </button>
           </div>
         </div>
@@ -45,11 +51,11 @@ export function NowPlayingView({ onClose, onToggleQueue, queueOpen }: {
           <>
             <div className="now-playing-feature">
               <div className="now-playing-artwork">
-                <Artwork src={track.artworkSrc} kind="track" className="now-playing-cover" />
+                <Artwork src={track.artworkSrc} kind="track" className="now-playing-cover" glow />
               </div>
               <div className="now-playing-info">
                 <h1 id="now-playing-heading" className="now-playing-label">Now Playing</h1>
-                <h2>{track.title}</h2>
+                <h2 title={track.title}>{track.title}</h2>
                 <div className="now-playing-credit">
                   <EntityLink route={track.artistRoute} onNavigate={onClose}>{track.artistName ?? UNKNOWN_ARTIST}</EntityLink>
                   {track.source.kind === "catalog" && track.source.provider === "soundcloud" && (

@@ -2,7 +2,7 @@
 
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::models::*;
 
 const TRACK_COLUMNS: &str = "t.id, t.title, t.artist_id, ar.name, t.album_id, al.title, \
@@ -217,8 +217,75 @@ pub fn get_album(conn: &Connection, id: i64) -> AppResult<Option<Album>> {
 
 // ------------------------------------------------------------- playlists
 
+pub fn set_liked(conn: &Connection, track_id: i64, liked: bool) -> AppResult<()> {
+    let sql = if liked {
+        "INSERT OR IGNORE INTO liked_tracks (track_id, liked_at) VALUES (?1, unixepoch())"
+    } else {
+        "DELETE FROM liked_tracks WHERE track_id = ?1"
+    };
+    conn.execute(sql, [track_id])?;
+    Ok(())
+}
+
+pub fn save_playlist(
+    conn: &Connection,
+    id: Option<i64>,
+    name: &str,
+    description: &str,
+) -> AppResult<i64> {
+    let name = name.trim();
+    let description = description.trim();
+    if name.is_empty() || name.chars().count() > 120 || description.chars().count() > 500 {
+        return Err(AppError::Database("Check the playlist name and description.".into()));
+    }
+    if let Some(id) = id {
+        if conn.execute(
+            "UPDATE playlists SET name = ?1, description = ?2, updated_at = unixepoch() WHERE id = ?3",
+            params![name, description, id],
+        )? == 0 {
+            return Err(AppError::NotFound("Playlist".into()));
+        }
+        Ok(id)
+    } else {
+        conn.execute(
+            "INSERT INTO playlists (name, description, created_at, updated_at) VALUES (?1, ?2, unixepoch(), unixepoch())",
+            params![name, description],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+}
+
+pub fn edit_playlist_tracks(
+    conn: &mut Connection,
+    playlist_id: i64,
+    track_id: Option<i64>,
+    entry_id: Option<i64>,
+) -> AppResult<()> {
+    let tx = conn.transaction()?;
+    match (track_id, entry_id) {
+        (Some(track), None) => tx.execute(
+            "INSERT INTO playlist_tracks (playlist_id, track_id, position)
+             SELECT ?1, ?2, COALESCE(MAX(position) + 1, 0) FROM playlist_tracks WHERE playlist_id = ?1",
+            params![playlist_id, track],
+        )?,
+        (None, Some(entry)) => tx.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1 AND id = ?2",
+            params![playlist_id, entry],
+        )?,
+        _ => return Err(AppError::Database("Choose a song to add or remove.".into())),
+    };
+    if tx.changes() == 0 {
+        return Err(AppError::NotFound("Playlist entry".into()));
+    }
+    tx.execute("UPDATE playlists SET updated_at = unixepoch() WHERE id = ?1", [playlist_id])?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn map_playlist(row: &Row) -> rusqlite::Result<Playlist> {
     Ok(Playlist {
+        description: row.get(6)?,
+        artwork_path: row.get(7)?,
         id: row.get(0)?,
         name: row.get(1)?,
         created_at: row.get(2)?,
@@ -229,7 +296,11 @@ fn map_playlist(row: &Row) -> rusqlite::Result<Playlist> {
 }
 
 const PLAYLIST_SELECT: &str = "SELECT p.id, p.name, p.created_at, p.updated_at, \
-    COUNT(pt.id), COALESCE(SUM(t.duration_ms), 0) \
+    COUNT(pt.id), COALESCE(SUM(t.duration_ms), 0), p.description, \
+    (SELECT COALESCE(song.artwork_path, album.artwork_path) FROM playlist_tracks slot \
+     JOIN tracks song ON song.id = slot.track_id LEFT JOIN albums album ON album.id = song.album_id \
+     WHERE slot.playlist_id = p.id AND COALESCE(song.artwork_path, album.artwork_path) IS NOT NULL \
+     ORDER BY slot.position, slot.id LIMIT 1) \
     FROM playlists p \
     LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id \
     LEFT JOIN tracks t ON t.id = pt.track_id";
@@ -553,6 +624,30 @@ mod tests {
         assert_eq!(search_tracks(&c, "100%", 50).unwrap().len(), 1);
         assert_eq!(search_tracks(&c, "%", 50).unwrap().len(), 1);
         assert!(search_tracks(&c, "   ", 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn edit_likes_and_duplicate_playlist_entries() {
+        let mut c = db();
+        insert_track(&c, &track("a.mp3", "First", None, None, None)).unwrap();
+        set_liked(&c, 1, true).unwrap();
+        assert_eq!(get_liked_tracks(&c).unwrap().len(), 1);
+        set_liked(&c, 1, false).unwrap();
+        assert!(get_liked_tracks(&c).unwrap().is_empty());
+        assert!(save_playlist(&c, None, "  ", "").is_err());
+        let id = save_playlist(&c, None, "Music", "").unwrap();
+        save_playlist(&c, Some(id), "New name", "Notes").unwrap();
+        for _ in 0..2 {
+            edit_playlist_tracks(&mut c, id, Some(1), None).unwrap();
+        }
+        assert!(edit_playlist_tracks(&mut c, id, Some(999), None).is_err());
+        assert!(edit_playlist_tracks(&mut c, id + 1, None, Some(1)).is_err());
+        edit_playlist_tracks(&mut c, id, None, Some(1)).unwrap();
+        let data = get_playlist(&c, id).unwrap().unwrap();
+        assert_eq!(data.playlist.description, "Notes");
+        assert_eq!(data.playlist.name, "New name");
+        assert_eq!(data.entries.len(), 1);
+        assert_eq!(data.entries[0].entry_id, 2);
     }
 
     #[test]

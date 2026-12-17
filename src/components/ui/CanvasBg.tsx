@@ -1,8 +1,9 @@
 import { useEffect, useRef } from "react";
-import { selectionAccent, themeBackgroundColors, useSettingsStore } from "@/store/settingsStore";
+import { themeBackgroundColors, useSettingsStore } from "@/store/settingsStore";
 
 export function CanvasBg({ paused = false }: { paused?: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const accelerated = useSettingsStore((s) => s.hardwareAcceleration);
   const mode = useSettingsStore((s) => s.backgroundMode);
   const colors = useSettingsStore((s) => themeBackgroundColors(s.backgroundColors));
   const speed = useSettingsStore((s) => s.backgroundSpeed);
@@ -11,21 +12,9 @@ export function CanvasBg({ paused = false }: { paused?: boolean }) {
   const reduceMotion = useSettingsStore((s) => s.reduceMotion);
   const saturation = useSettingsStore((s) => s.saturation);
   const hueShift = useSettingsStore((s) => s.hueShift);
-  const glassBlur = useSettingsStore((s) => s.glassBlur);
-  const glassOpacity = useSettingsStore((s) => s.glassOpacity);
-  const accent = useSettingsStore((s) => selectionAccent(s.accent));
-  const density = useSettingsStore((s) => s.density);
   const vignette = useSettingsStore((s) => s.vignette);
   const filmGrain = useSettingsStore((s) => s.filmGrain);
   const showCanvas = ambientGlow && mode !== "plain" && !paused;
-
-  useEffect(() => {
-    const root = document.documentElement;
-    root.dataset.density = density;
-    root.style.setProperty("--personal-accent", accent.label === "Maple" ? "var(--color-maple)" : accent.color);
-    root.style.setProperty("--glass-blur", `${glassBlur}px`);
-    root.style.setProperty("--glass-opacity", String(glassOpacity / 100));
-  }, [density, accent, glassBlur, glassOpacity]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -33,7 +22,7 @@ export function CanvasBg({ paused = false }: { paused?: boolean }) {
 
     const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
     const shouldAnimate = () => !document.hidden && !reduceMotion && !motionPreference.matches && mode !== "glow" && speed > 0;
-    const gl = canvas.getContext("webgl", { alpha: true, antialias: false });
+    const gl = accelerated ? canvas.getContext("webgl", { alpha: true, antialias: false }) : null;
     if (!gl) {
       // Fall back to canvas 2D if WebGL is unavailable
       return tryDraw2D(canvas, shouldAnimate, motionPreference, colors, speed, brightness);
@@ -156,12 +145,12 @@ export function CanvasBg({ paused = false }: { paused?: boolean }) {
       glCtx.deleteProgram(program);
       glCtx.deleteBuffer(posBuffer);
     };
-  }, [showCanvas, mode, colors, speed, brightness, reduceMotion]);
+  }, [showCanvas, mode, colors, speed, brightness, reduceMotion, accelerated]);
 
   return (
     <div className="workspace-ambience" aria-hidden="true">
       {showCanvas && (
-        <canvas
+        <canvas key={accelerated ? "webgl" : "2d"}
           ref={canvasRef}
           style={{ filter: `saturate(${saturation * 2}%) hue-rotate(${(hueShift - 50) * 3.6}deg)` }}
         />

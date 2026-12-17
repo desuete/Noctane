@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { errorMessage } from "@/services/libraryApi";
 import { perfLogEvent } from "@/services/perfApi";
 import type { AudioEngine, EngineHandlers, EngineStatus } from "./engine";
+import { settingsApi, type AudioPreferences, type AudioQuality } from "@/services/settingsApi";
 import type { PlayerTrack } from "./types";
 
 /** Mirrors `PlayerEvent` in src-tauri/src/player/engine.rs. */
@@ -12,6 +13,43 @@ type PlayerEvent = { playbackRequestId: string | null; generation: number } & (
   | { type: "ended" }
   | { type: "error"; message: string }
 );
+
+type Playback = {
+  playbackRequestId: string;
+  provider: string | null;
+  videoId: string | null;
+  generation: number | null;
+  loggedProgress: boolean;
+  loggedPlaying: boolean;
+};
+
+type Staged = {
+  from: Playback;
+  play: Playback;
+  outgoingEnded: boolean;
+  progress?: Extract<PlayerEvent, { type: "progress" }>;
+  state?: Extract<PlayerEvent, { type: "state" }>;
+  terminal?: Extract<PlayerEvent, { type: "ended" | "error" }>;
+  cancellation?: Promise<boolean>;
+};
+
+function toRequest(track: PlayerTrack) {
+  return track.source.kind === "local"
+    ? { kind: "local", filePath: track.source.filePath }
+    : { kind: "catalog", provider: track.source.provider, providerId: track.source.providerId };
+}
+
+function newPlayback(track: PlayerTrack): Playback {
+  const request = toRequest(track);
+  return {
+    playbackRequestId: crypto.randomUUID(),
+    provider: request.provider ?? null,
+    videoId: request.provider === "youtubemusic" ? request.providerId : null,
+    generation: null,
+    loggedProgress: false,
+    loggedPlaying: false,
+  };
+}
 
 /**
  * The native engine: mpv, controlled by the Rust backend. The backend resolves provider
@@ -23,14 +61,19 @@ export class MpvEngine implements AudioEngine {
   private handlers: EngineHandlers | null = null;
   private listening = false;
   private sequence = 0;
-  private playback: {
-    playbackRequestId: string;
-    provider: string | null;
-    videoId: string | null;
-    generation: number | null;
-    loggedProgress: boolean;
-    loggedPlaying: boolean;
-  } | null = null;
+  private playback: Playback | null = null;
+  private staged: Staged | null = null;
+  private fadeSeconds = 0;
+  private fadeRevision = 0;
+  private switching: Staged | null = null;
+
+  readonly crossfade = {
+    seconds: () => this.fadeSeconds,
+    revision: () => this.fadeRevision,
+    prepare: (track: PlayerTrack) => this.prepareNext(track),
+    start: (commit: () => boolean) => this.startCrossfade(commit),
+    cancel: () => this.cancelCrossfade(),
+  };
 
   constructor(private readonly clientId: number) {}
 
@@ -43,12 +86,38 @@ export class MpvEngine implements AudioEngine {
     if (this.listening) return;
     this.listening = true;
     void listen<PlayerEvent>("player://event", (e) => this.onEvent(e.payload));
+    let received = false;
+    let quality: AudioQuality | undefined;
+    void listen<AudioPreferences>("settings://audio", ({ payload }) => {
+      received = true;
+      this.fadeSeconds = payload.crossfadeSeconds;
+      this.fadeRevision++;
+      this.cancelCrossfade();
+      if (payload.quality !== quality) this.handlers?.onQualityChanged?.();
+      quality = payload.quality;
+    }).then(() => settingsApi.audio()).then((value) => {
+      if (!received && value) {
+        this.fadeSeconds = value.crossfadeSeconds;
+        quality = value.quality;
+      }
+    }).catch((error) => console.warn("Could not read crossfade preferences:", errorMessage(error)));
   }
 
   private onEvent(event: PlayerEvent) {
     const h = this.handlers;
     const play = this.playback;
+    const switching = this.switching;
+    if (switching && event.playbackRequestId === switching.play.playbackRequestId) {
+      if (event.type === "progress") switching.progress = event;
+      else if (event.type === "state") switching.state = event;
+      else switching.terminal = event;
+      return;
+    }
     if (!h || !play || event.playbackRequestId !== play.playbackRequestId) return;
+    if (switching?.from === play && event.type === "ended") {
+      switching.outgoingEnded = true;
+      return;
+    }
     if (play.generation !== null && event.generation !== play.generation) return;
     switch (event.type) {
       case "progress": {
@@ -86,17 +155,13 @@ export class MpvEngine implements AudioEngine {
   }
 
   async play(track: PlayerTrack, volume: number, requestStartedAt = performance.now()): Promise<void> {
-    const playbackRequestId = crypto.randomUUID();
-    const provider = track.source.kind === "catalog" ? track.source.provider : null;
-    const videoId = track.source.kind === "catalog" && track.source.provider === "youtubemusic" ? track.source.providerId : null;
+    this.cancelCrossfade();
+    const play = newPlayback(track);
+    const { playbackRequestId, videoId } = play;
     const clientToCommandDispatchMs = Math.max(0, Math.round(performance.now() - requestStartedAt));
-    const play = { playbackRequestId, provider, videoId, generation: null as number | null, loggedProgress: false, loggedPlaying: false };
     this.playback = play;
     try {
-      const request =
-        track.source.kind === "local"
-          ? { kind: "local", filePath: track.source.filePath }
-          : { kind: "catalog", provider: track.source.provider, providerId: track.source.providerId };
+      const request = toRequest(track);
       const generation = await invoke<number>("player_play", {
         request,
         volume,
@@ -118,6 +183,76 @@ export class MpvEngine implements AudioEngine {
     }
   }
 
+  private async prepareNext(track: PlayerTrack): Promise<number | null> {
+    const from = this.playback;
+    if (!from || !this.fadeSeconds) return null;
+    this.cancelCrossfade();
+    const play = newPlayback(track);
+    const stage: Staged = { from, play, outgoingEnded: false };
+    this.staged = stage;
+    try {
+      const ready = await invoke<{ generation: number; durationMs: number } | null>("player_stage_next", {
+        request: toRequest(track),
+        id: play.playbackRequestId,
+        from: from.playbackRequestId,
+        order: this.nextSelection(),
+      });
+      if (this.staged !== stage || !ready) return null;
+      play.generation = ready.generation;
+      return ready.durationMs;
+    } catch (error) {
+      console.warn("Could not prepare the crossfade:", errorMessage(error));
+      return null;
+    }
+  }
+
+  private cancelCrossfade() {
+    const stage = this.staged;
+    if (!stage) return;
+    this.staged = null;
+    stage.cancellation = invoke<boolean>("player_cancel_crossfade", {
+      id: stage.play.playbackRequestId,
+      order: this.nextSelection(),
+    }).catch((error) => {
+      console.warn("Could not cancel the crossfade:", errorMessage(error));
+      return false;
+    });
+  }
+
+  private async startCrossfade(commit: () => boolean): Promise<boolean> {
+    const stage = this.staged;
+    if (!stage || this.switching || stage.play.generation === null) return false;
+    this.switching = stage;
+    try {
+      const generation = await invoke<number | null>("player_start_crossfade", {
+        id: stage.play.playbackRequestId,
+        order: this.nextSelection(),
+      });
+      if (this.playback !== stage.from || generation === null) return false;
+      if (this.staged !== stage || !commit()) {
+        if (this.staged === stage) this.cancelCrossfade();
+        const restored = await stage.cancellation;
+        if (!restored && this.playback === stage.from) stage.outgoingEnded = true;
+        return false;
+      }
+      this.staged = null;
+      stage.play.generation = generation;
+      this.playback = stage.play;
+      this.switching = null;
+      if (stage.progress) this.onEvent(stage.progress);
+      if (stage.state) this.onEvent(stage.state);
+      else this.handlers?.onStatus("playing");
+      if (stage.terminal) this.onEvent(stage.terminal);
+      return true;
+    } catch (error) {
+      console.warn("Could not start the crossfade:", errorMessage(error));
+      return false;
+    } finally {
+      if (this.switching === stage) this.switching = null;
+      if (stage.outgoingEnded && this.playback === stage.from) this.handlers?.onEnded();
+    }
+  }
+
   private call(command: string, args?: Record<string, unknown>): Promise<void> {
     return invoke<void>(command, args).catch((e) => {
       throw new Error(errorMessage(e));
@@ -127,10 +262,14 @@ export class MpvEngine implements AudioEngine {
   pause = () => this.call("player_pause");
   resume = () => this.call("player_resume");
   stop = () => {
+    this.cancelCrossfade();
     this.playback = null;
     return this.call("player_stop", { selectionOrder: this.nextSelection() });
   };
-  seek = (positionMs: number) => this.call("player_seek", { positionMs: Math.max(0, Math.round(positionMs)) });
+  seek = (positionMs: number) => {
+    this.cancelCrossfade();
+    return this.call("player_seek", { positionMs: Math.max(0, Math.round(positionMs)) });
+  };
   setVolume = (volume: number) => this.call("player_set_volume", { volume });
   setMuted = (muted: boolean) => this.call("player_set_muted", { muted });
 }

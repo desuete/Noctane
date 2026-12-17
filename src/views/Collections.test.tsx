@@ -67,7 +67,7 @@ describe("Phase 4 collections", () => {
     fireEvent.click(screen.getByRole("button", { name: "Play" }));
     expect(playQueue.mock.calls[0][0].map((item: Track) => item.title)).toEqual([track.title, firstTrack.title, track.title]);
     fireEvent.click(screen.getByRole("button", { name: "Shuffle" }));
-    expect(playQueue.mock.calls[1]).toHaveLength(2);
+    expect(playQueue).toHaveBeenLastCalledWith(expect.any(Array), 0, { shuffle: true });
     expect(playQueue.mock.calls[1][0].map((item: Track) => item.title).sort()).toEqual([firstTrack.title, track.title, track.title]);
   });
 

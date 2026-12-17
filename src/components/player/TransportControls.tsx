@@ -1,5 +1,5 @@
 import { Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
-import type { CSSProperties, ReactNode } from "react";
+import { useState, type CSSProperties, type MouseEventHandler, type ReactNode } from "react";
 import { usePlayerStore, useProgressStore } from "@/store/playerStore";
 import { formatDuration } from "@/utils/format";
 
@@ -12,7 +12,7 @@ export function ControlButton({
   children,
 }: {
   label: string;
-  onClick: () => void;
+  onClick: MouseEventHandler<HTMLButtonElement>;
   active?: boolean;
   disabled?: boolean;
   expanded?: boolean;
@@ -38,12 +38,21 @@ export function ControlButton({
 export function ProgressBar({ disabled }: { disabled: boolean }) {
   const position = useProgressStore((s) => s.positionMs);
   const duration = useProgressStore((s) => s.durationMs);
+  const [preview, setPreview] = useState<number | null>(null);
   const seek = usePlayerStore.getState().seek;
   return (
     <div className="transport-timeline">
       <span className="text-right">{formatDuration(position)}</span>
+      <div className="transport-seek" onPointerLeave={() => setPreview(null)}>
+        {preview !== null && !disabled && duration > 0 && (
+          <output aria-hidden="true" style={{ left: `${preview * 100}%` }}>{formatDuration(preview * duration)}</output>
+        )}
       <input
         type="range"
+        onPointerMove={(event) => {
+          const rect = event.currentTarget.getBoundingClientRect();
+          setPreview(Math.max(0, Math.min(1, (event.clientX - rect.left - 6) / (rect.width - 12))));
+        }}
         aria-label="Seek"
         aria-valuetext={`${formatDuration(position)} of ${formatDuration(duration)}`}
         min={0}
@@ -55,6 +64,7 @@ export function ProgressBar({ disabled }: { disabled: boolean }) {
         className="transport-slider"
         style={{ "--meter": `${duration > 0 ? Math.min(position / duration, 1) * 100 : 0}%` } as CSSProperties}
       />
+      </div>
       <span>{formatDuration(duration)}</span>
     </div>
   );
@@ -90,6 +100,8 @@ export function TransportButtons({ disabled }: { disabled: boolean }) {
   const status = usePlayerStore((s) => s.status);
   const repeat = usePlayerStore((s) => s.repeat);
   const shuffle = usePlayerStore((s) => s.shuffle);
+  const hasQueued = usePlayerStore((s) => s.queue.length > 0);
+  const canStart = disabled && hasQueued;
   const hasNext = usePlayerStore((s) => s.index < s.queue.length - 1 || s.repeat === "all");
   const { toggle, next, previous, cycleRepeat, toggleShuffle } = usePlayerStore.getState();
   const playing = status === "playing";
@@ -106,10 +118,14 @@ export function TransportButtons({ disabled }: { disabled: boolean }) {
       </ControlButton>
       <button
         type="button"
+        title={loading ? "Pause while loading" : playing ? "Pause" : "Play"}
         aria-label={loading ? "Pause while loading" : playing ? "Pause" : "Play"}
         aria-busy={loading || undefined}
-        onClick={toggle}
-        disabled={disabled}
+        onClick={canStart ? () => {
+          const player = usePlayerStore.getState();
+          player.playQueue(player.queue, 0);
+        } : toggle}
+        disabled={disabled && !canStart}
         className="transport-play"
       >
         {loading ? (

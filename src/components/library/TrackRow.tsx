@@ -1,5 +1,6 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import { AudioLines, Play } from "lucide-react";
+import { fromLocal } from "@/playback/sources";
 import { UNKNOWN_ARTIST } from "@/library/search";
 import { useSelectionStore } from "@/store/selectionStore";
 import { currentTrack, usePlayerStore } from "@/store/playerStore";
@@ -12,11 +13,13 @@ import { EntityLink } from "./EntityLink";
 import { LikeIndicator } from "./LikeIndicator";
 import { gridTemplate, type TrackColumns } from "./trackColumns";
 import { RatingStars } from "@/components/ui/RatingStars";
+import { TrackQueueMenu } from "@/components/player/TrackQueueMenu";
 import { ShareButton } from "@/components/ui/ShareButton";
 import { useRatingStore } from "@/store/ratingStore";
 
 interface Props {
   track: Track;
+  onRemove?: () => void;
   columns: TrackColumns;
   /** Text for the leading number column when `columns.index` is set. */
   indexLabel?: string;
@@ -26,8 +29,10 @@ interface Props {
   onPlay?: () => void;
 }
 
-export const TrackRow = memo(function TrackRow({ track, columns, indexLabel, height, onPlay, presentation }: Props) {
+export const TrackRow = memo(function TrackRow({ track, onRemove, columns, indexLabel, height, onPlay, presentation }: Props) {
   const selected = useSelectionStore((s) => s.selected?.id === track.id);
+  const playable = Boolean(track.filePath);
+  const [menuOpen, setMenuOpen] = useState(false);
   const playing = usePlayerStore((s) => currentTrack(s)?.id === `local:${track.id}`);
   const select = useSelectionStore.getState().select;
 
@@ -40,6 +45,11 @@ export const TrackRow = memo(function TrackRow({ track, columns, indexLabel, hei
   return (
     <div
       role="row"
+      onContextMenu={presentation && (playable || onRemove) ? (event) => {
+        event.preventDefault();
+        event.currentTarget.querySelector<HTMLButtonElement>("[data-track-menu]")?.focus({ preventScroll: true });
+        setMenuOpen(true);
+      } : undefined}
       aria-selected={selected}
       aria-current={presentation && playing ? "true" : undefined}
       onClick={() => select(track)}
@@ -73,7 +83,10 @@ export const TrackRow = memo(function TrackRow({ track, columns, indexLabel, hei
         ) : <Artwork path={track.artworkPath} kind="track" className="h-10 w-10" />)}
         <div className="min-w-0">
           <div title={presentation ? track.title : undefined} className={cn("truncate font-medium", selected || playing ? "text-accent" : "text-fg", presentation && "music-track-title")}>
-            <span>{track.title}</span>
+            {presentation && onPlay ? <button type="button" className="music-track-name"
+              onClick={(event) => { event.stopPropagation(); onPlay(); }} onDoubleClick={(event) => event.stopPropagation()}>
+              {track.title}
+            </button> : <span>{track.title}</span>}
           </div>
           {/* Without an artist column the artist moves under the title. */}
           {!columns.artist && columns.artistSubtitle !== false && (
@@ -96,7 +109,7 @@ export const TrackRow = memo(function TrackRow({ track, columns, indexLabel, hei
         </div>
       )}
 
-      <LikeIndicator liked={track.liked} />
+      <LikeIndicator localId={track.id} liked={track.liked} />
 
       <span className={cn("text-right text-sm tabular-nums", presentation && "music-track-time")}>
         {track.durationMs > 0 && formatDuration(track.durationMs)}
@@ -112,15 +125,20 @@ export const TrackRow = memo(function TrackRow({ track, columns, indexLabel, hei
         />
       </div>
 
-      {/* Share button */}
-      <ShareButton
-        kind="track"
-        id={`local:${track.id}`}
-        title={track.title}
-        sub={track.artistName ?? UNKNOWN_ARTIST}
-        artworkUrl={track.artworkPath}
-        className={presentation ? "music-track-share" : "ml-2"}
-      />
+      <div className={presentation ? "music-track-actions" : undefined}>
+        <ShareButton
+          kind="track"
+          id={`local:${track.id}`}
+          title={track.title}
+          sub={track.artistName ?? UNKNOWN_ARTIST}
+          artworkUrl={track.artworkPath}
+          className={presentation ? "music-track-share" : "ml-2"}
+        />
+        {presentation && (playable || onRemove) && (
+          <TrackQueueMenu localId={track.id} onRemove={onRemove} playable={playable} title={track.title} open={menuOpen} onOpen={() => setMenuOpen(true)}
+            onClose={() => setMenuOpen(false)} getTrack={() => fromLocal(track)} />
+        )}
+      </div>
     </div>
   );
 });

@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useState } from "react";
 import { AudioLines, Play } from "lucide-react";
 import { Artwork } from "@/components/ui/Artwork";
 import { musicTrackGrid } from "@/components/ui/musicTrackGrid";
@@ -15,6 +15,7 @@ import { artworkLogWrite } from "@/services/perfApi";
 import { AvailabilityBadge } from "./badges";
 import { perfLogEvent } from "@/services/perfApi";
 import { RatingStars } from "@/components/ui/RatingStars";
+import { TrackQueueMenu } from "@/components/player/TrackQueueMenu";
 import { ShareButton } from "@/components/ui/ShareButton";
 import { useRatingStore } from "@/store/ratingStore";
 
@@ -101,8 +102,9 @@ export const CatalogTrackRow = memo(function CatalogTrackRow({ track, columns, i
     albumTitle: track.albumTitle,
   }));
 
+  const [menuOpen, setMenuOpen] = useState(false);
   const playing = usePlayerStore((s) => currentTrack(s)?.id === track.key);
-  const playable = fromCatalog(track) !== null;
+  const playable = track.playback.kind === "full";
   const prefetch = useYtDlpPrefetch(playable && track.provider === "youtubemusic" ? track.providerId : null);
   const play = () => {
     if (!playable) return;
@@ -119,6 +121,11 @@ export const CatalogTrackRow = memo(function CatalogTrackRow({ track, columns, i
   return (
     <div
       role="row"
+      onContextMenu={presentation && playable ? (event) => {
+        event.preventDefault();
+        event.currentTarget.querySelector<HTMLButtonElement>("[data-track-menu]")?.focus({ preventScroll: true });
+        setMenuOpen(true);
+      } : undefined}
       aria-current={presentation && playing ? "true" : undefined}
       onDoubleClick={play}
       onPointerEnter={(event) => prefetch.hover(event.pointerType)}
@@ -153,7 +160,8 @@ export const CatalogTrackRow = memo(function CatalogTrackRow({ track, columns, i
         </button>
         <div className="min-w-0">
           <div title={presentation ? track.title : undefined} className={cn("truncate font-medium", playing ? "text-accent" : "text-fg", presentation && "music-track-title")}>
-            <span>{track.title}</span>
+            {presentation && playable ? <button type="button" className="music-track-name" onClick={play}
+              onDoubleClick={(event) => event.stopPropagation()}>{track.title}</button> : <span>{track.title}</span>}
             {track.explicit && (
               <span className="ml-2 rounded bg-white/10 px-1 text-[10px] font-semibold text-fg-dim" title="Explicit">
                 E
@@ -197,15 +205,20 @@ export const CatalogTrackRow = memo(function CatalogTrackRow({ track, columns, i
         />
       </div>
 
-      {/* Share button */}
-      <ShareButton
-        kind="track"
-        id={track.key}
-        title={track.title}
-        sub={track.artistName ?? UNKNOWN_ARTIST}
-        artworkUrl={track.artworkUrl}
-        className={presentation ? "music-track-share" : "ml-2"}
-      />
+      <div className={presentation ? "music-track-actions" : undefined}>
+        <ShareButton
+          kind="track"
+          id={track.key}
+          title={track.title}
+          sub={track.artistName ?? UNKNOWN_ARTIST}
+          artworkUrl={track.artworkUrl}
+          className={presentation ? "music-track-share" : "ml-2"}
+        />
+        {presentation && playable && (
+          <TrackQueueMenu title={track.title} open={menuOpen} onOpen={() => setMenuOpen(true)}
+            onClose={() => setMenuOpen(false)} getTrack={() => fromCatalog(track)} />
+        )}
+      </div>
     </div>
   );
 });

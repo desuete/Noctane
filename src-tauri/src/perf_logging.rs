@@ -9,7 +9,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
@@ -19,7 +19,6 @@ use uuid::Uuid;
 
 const MAX_LOG_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
 const MAX_ROTATED_FILES: usize = 3;
-const LOG_DIR_NAME: &str = "com.noctane.musicplayer";
 const LOG_SUBDIR: &str = "logs";
 const LOG_FILE_NAME: &str = "performance.log";
 
@@ -42,11 +41,8 @@ pub struct PerfLogger {
 }
 
 impl PerfLogger {
-    pub fn new() -> std::io::Result<Self> {
-        let appdata = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir());
-        let log_dir = appdata.join(LOG_DIR_NAME).join(LOG_SUBDIR);
+    pub fn new(data_dir: &Path) -> std::io::Result<Self> {
+        let log_dir = data_dir.join(LOG_SUBDIR);
         fs::create_dir_all(&log_dir)?;
 
         let log_path = log_dir.join(LOG_FILE_NAME);
@@ -68,6 +64,7 @@ impl PerfLogger {
 
     /// Write one entry to the log file. Rotates if the file exceeds MAX_LOG_SIZE.
     pub fn log(&self, entry: PerfEntry) {
+        if !crate::settings::log_event(false, &entry.event) { return; }
         let dt: DateTime<Utc> = SystemTime::now().into();
         let timestamp = dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         let elapsed_ms = self.start_time.elapsed().as_millis() as u64;
@@ -145,8 +142,8 @@ impl PerfLogger {
 static PERF_LOGGER: OnceLock<PerfLogger> = OnceLock::new();
 
 /// Initialize the global logger (called once from lib.rs setup).
-pub fn init() -> std::io::Result<()> {
-    PERF_LOGGER.set(PerfLogger::new()?).map_err(|_| {
+pub fn init(data_dir: &Path) -> std::io::Result<()> {
+    PERF_LOGGER.set(PerfLogger::new(data_dir)?).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "perf logger already initialized",
@@ -189,29 +186,12 @@ pub fn perf_log_event(req: LogEventRequest) {
 
 /// Open the log folder in the system file explorer.
 #[tauri::command]
-pub fn perf_log_open_folder() -> Result<String, String> {
-    if let Some(logger) = PERF_LOGGER.get() {
-        let dir = logger.log_dir().clone();
-        let dir_str = dir.to_string_lossy().to_string();
-        let dir_clone = dir;
-        tauri::async_runtime::spawn(async move {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = std::process::Command::new("explorer")
-                    .arg(&dir_clone)
-                    .spawn();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(&dir_clone)
-                    .spawn();
-            }
-        });
-        Ok(dir_str)
-    } else {
-        Err("performance logger not initialized".into())
-    }
+pub fn perf_log_open_folder(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let logger = get().ok_or("Log file is unavailable.")?;
+    let path = logger.log_dir().to_string_lossy().to_string();
+    app.opener().open_path(&path, None::<&str>).map_err(|error| error.to_string())?;
+    Ok(path)
 }
 
 /// Export a compact diagnostic report for the last 3 playback attempts.

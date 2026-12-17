@@ -3,8 +3,7 @@
 //! Provides Supabase Auth (signup, signin, signout, session) via the Supabase
 //! REST API using `reqwest`. Session tokens (access token, refresh token, expiry)
 //! are stored in the operating system's credential store via `KeyringStore`.
-//! Public configuration (Supabase URL, anon key) is stored in the
-//! `provider_settings` SQLite table. Nothing is stored in the frontend bundle.
+//! The build script provides the project configuration to Rust.
 //!
 //! This module is UI-agnostic: it only exposes Tauri commands and state. The
 //! frontend (AuthView, ProfileView, etc.) invokes these commands through Tauri IPC.
@@ -14,6 +13,10 @@
 
 pub mod client;
 pub mod commands;
+
+#[cfg(test)]
+#[path = "../../config/supabase_project.rs"]
+mod build_config;
 
 use crate::catalog::config::ProviderConfig;
 use reqwest::Client;

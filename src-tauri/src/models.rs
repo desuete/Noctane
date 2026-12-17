@@ -55,6 +55,8 @@ pub struct Album {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Playlist {
+    pub description: String,
+    pub artwork_path: Option<String>,
     pub id: i64,
     pub name: String,
     pub created_at: i64,

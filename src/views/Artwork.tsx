@@ -116,7 +116,7 @@ export function NowPlayingView() {
           {/* Lyrics panel */}
           <div className="flex-1 max-w-[520px] overflow-y-auto">
             {track ? (
-              <LyricsPanel trackId={`track:${track.id}`} currentTime={useProgressStore.getState().positionMs} duration={useProgressStore.getState().durationMs} />
+              <LyricsPanel />
             ) : (
               <div className="flex h-full items-center justify-center text-fg-faint text-sm italic">No lyrics available</div>
             )}

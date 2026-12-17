@@ -152,6 +152,7 @@ pub struct AudioCacheEntry {
     pub last_accessed_at: Option<i64>,
     pub last_verified_at: Option<i64>,
     pub pinned: bool,
+    pub quality: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +432,16 @@ pub fn build_final_path(
     provider_track_id: &str,
     ext: &str,
 ) -> AppResult<PathBuf> {
+    build_final_path_variant(paths, provider, provider_track_id, ext, None)
+}
+
+pub(crate) fn build_final_path_variant(
+    paths: &AudioCachePaths,
+    provider: &str,
+    provider_track_id: &str,
+    ext: &str,
+    quality: Option<crate::settings::AudioQuality>,
+) -> AppResult<PathBuf> {
     validate_component("provider", provider)?;
     validate_component("provider_track_id", provider_track_id)?;
     let provider_safe = sanitize_for_path(provider);
@@ -442,7 +453,12 @@ pub fn build_final_path(
     } else {
         format!("{id_safe}.{ext_safe}")
     };
-    let candidate = paths.blobs.join(provider_safe).join(shard).join(filename);
+    let folder = paths.blobs.join(provider_safe);
+    let folder = match quality {
+        Some(quality) => folder.join(quality.cache_key()),
+        None => folder,
+    };
+    let candidate = folder.join(shard).join(filename);
     ensure_inside(&paths.root, &candidate)
 }
 
@@ -586,6 +602,15 @@ pub fn record_entry(
     paths: &AudioCachePaths,
     entry: &NewAudioCacheEntry<'_>,
 ) -> AppResult<i64> {
+    record_entry_variant(db, paths, entry, "legacy")
+}
+
+pub(crate) fn record_entry_variant(
+    db: &Db,
+    paths: &AudioCachePaths,
+    entry: &NewAudioCacheEntry<'_>,
+    quality: &str,
+) -> AppResult<i64> {
     ensure_inside(&paths.root, entry.file_path)?;
     if entry.file_path.as_os_str().is_empty() {
         return Err(AppError::Provider("audio cache file path is empty".into()));
@@ -596,9 +621,9 @@ pub fn record_entry(
             "INSERT INTO audio_cache_entries (
                 provider, provider_track_id, canonical_id, file_path, file_size, container, codec,
                 bitrate_kbps, duration_ms, content_hash, state, failure_reason, created_at, updated_at,
-                last_accessed_at, last_verified_at, pinned
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,NULL,?15)
-             ON CONFLICT(provider, provider_track_id) DO UPDATE SET
+                last_accessed_at, last_verified_at, pinned, quality
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,NULL,NULL,?15,?16)
+             ON CONFLICT(provider, provider_track_id, quality) DO UPDATE SET
                 canonical_id=excluded.canonical_id,
                 file_path=excluded.file_path,
                 file_size=excluded.file_size,
@@ -627,11 +652,12 @@ pub fn record_entry(
                 now,
                 now,
                 if entry.pinned { 1 } else { 0 },
+                quality,
             ],
         )?;
         let id = conn.query_row(
-            "SELECT id FROM audio_cache_entries WHERE provider = ?1 AND provider_track_id = ?2",
-            params![entry.provider, entry.provider_track_id],
+            "SELECT id FROM audio_cache_entries WHERE provider = ?1 AND provider_track_id = ?2 AND quality = ?3",
+            params![entry.provider, entry.provider_track_id, quality],
             |r| r.get(0),
         )?;
         Ok(id)
@@ -661,20 +687,30 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<AudioCacheEntry> {
         last_accessed_at: row.get(15)?,
         last_verified_at: row.get(16)?,
         pinned: pinned_i != 0,
+        quality: row.get(18)?,
     })
 }
 
-const ENTRY_SELECT: &str = "SELECT id, provider, provider_track_id, canonical_id, file_path, file_size, container, codec, bitrate_kbps, duration_ms, content_hash, state, failure_reason, created_at, updated_at, last_accessed_at, last_verified_at, pinned FROM audio_cache_entries";
+const ENTRY_SELECT: &str = "SELECT id, provider, provider_track_id, canonical_id, file_path, file_size, container, codec, bitrate_kbps, duration_ms, content_hash, state, failure_reason, created_at, updated_at, last_accessed_at, last_verified_at, pinned, quality FROM audio_cache_entries";
 
 pub fn get_entry(
     db: &Db,
     provider: &str,
     provider_track_id: &str,
 ) -> AppResult<Option<AudioCacheEntry>> {
+    get_entry_variant(db, provider, provider_track_id, "legacy")
+}
+
+pub(crate) fn get_entry_variant(
+    db: &Db,
+    provider: &str,
+    provider_track_id: &str,
+    quality: &str,
+) -> AppResult<Option<AudioCacheEntry>> {
     db.with(|conn| {
         conn.query_row(
-            &format!("{ENTRY_SELECT} WHERE provider = ?1 AND provider_track_id = ?2"),
-            params![provider, provider_track_id],
+            &format!("{ENTRY_SELECT} WHERE provider = ?1 AND provider_track_id = ?2 AND quality = ?3"),
+            params![provider, provider_track_id, quality],
             row_to_entry,
         )
         .optional()
@@ -699,7 +735,17 @@ pub fn get_playable_ready_entry(
     provider: &str,
     provider_track_id: &str,
 ) -> AppResult<Option<AudioCacheEntry>> {
-    let Some(entry) = get_entry(db, provider, provider_track_id)? else {
+    get_playable_variant(db, paths, provider, provider_track_id, "legacy")
+}
+
+pub(crate) fn get_playable_variant(
+    db: &Db,
+    paths: &AudioCachePaths,
+    provider: &str,
+    provider_track_id: &str,
+    quality: &str,
+) -> AppResult<Option<AudioCacheEntry>> {
+    let Some(entry) = get_entry_variant(db, provider, provider_track_id, quality)? else {
         return Ok(None);
     };
     if entry.state != AudioCacheState::Ready || entry.file_size <= 0 {
@@ -718,11 +764,15 @@ pub fn get_playable_ready_entry(
 /// Updates `last_accessed_at` (and `updated_at`) for a cache entry when it is used for playback.
 /// Best-effort helper; callers should treat failures as non-fatal.
 pub fn touch_last_accessed(db: &Db, provider: &str, provider_track_id: &str) -> AppResult<bool> {
+    touch_variant(db, provider, provider_track_id, "legacy")
+}
+
+pub(crate) fn touch_variant(db: &Db, provider: &str, provider_track_id: &str, quality: &str) -> AppResult<bool> {
     let now = now_unix();
     db.with(|conn| {
         let n = conn.execute(
-            "UPDATE audio_cache_entries SET last_accessed_at = ?1, updated_at = ?1 WHERE provider = ?2 AND provider_track_id = ?3 AND state = 'ready'",
-            params![now, provider, provider_track_id],
+            "UPDATE audio_cache_entries SET last_accessed_at = ?1, updated_at = ?1 WHERE provider = ?2 AND provider_track_id = ?3 AND quality = ?4 AND state = 'ready'",
+            params![now, provider, provider_track_id, quality],
         )?;
         Ok(n > 0)
     })
@@ -739,16 +789,26 @@ pub fn remove_entry(
     provider_track_id: &str,
     active_registry: Option<&ActiveUseRegistry>,
 ) -> AppResult<bool> {
-    let Some(entry) = get_entry(db, provider, provider_track_id)? else {
+    remove_variant(db, paths, provider, provider_track_id, "legacy", active_registry)
+}
+
+pub(crate) fn remove_variant(
+    db: &Db,
+    paths: &AudioCachePaths,
+    provider: &str,
+    provider_track_id: &str,
+    quality: &str,
+    active_registry: Option<&ActiveUseRegistry>,
+) -> AppResult<bool> {
+    let Some(entry) = get_entry_variant(db, provider, provider_track_id, quality)? else {
         return Ok(false);
     };
     let Some(reg) = active_registry else {
         // B1/B2: no safe deletion proof without registry/exclusion.
         return Ok(false);
     };
-    let key = (provider.to_string(), provider_track_id.to_string());
-    let inflight = list_inflight_ingest_provider_tracks(db)?;
-    if inflight.contains(&key) {
+    let inflight = list_inflight_ingest_keys(db)?;
+    if inflight.contains(&(provider.into(), provider_track_id.into(), quality.into())) {
         return Ok(false);
     }
     let path = PathBuf::from(&entry.file_path);
@@ -776,8 +836,8 @@ pub fn remove_entry(
     // Registry refcount state is unchanged by file deletion; delete DB row only after safe file handling.
     match db.with(|conn| {
         conn.execute(
-            "DELETE FROM audio_cache_entries WHERE provider = ?1 AND provider_track_id = ?2",
-            params![provider, provider_track_id],
+            "DELETE FROM audio_cache_entries WHERE id = ?1",
+            params![entry.id],
         )
         .map(|n| n > 0)
         .map_err(Into::into)
@@ -787,8 +847,7 @@ pub fn remove_entry(
             // Blob removed but DB index not deleted: quarantine so a missing blob is not treated as Ready.
             let _ = quarantine_entry_after_blob_removed(
                 db,
-                provider,
-                provider_track_id,
+                entry.id,
                 "blob_removed_db_delete_failed",
             );
             Ok(false)
@@ -884,7 +943,7 @@ pub fn get_cache_usage_bytes(db: &Db) -> AppResult<u64> {
 pub fn count_ready_cached_tracks(db: &Db) -> AppResult<u64> {
     db.with(|conn| {
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM audio_cache_entries WHERE state = 'ready'",
+            "SELECT COUNT(*) FROM (SELECT DISTINCT provider, provider_track_id FROM audio_cache_entries WHERE state = 'ready')",
             [],
             |r| r.get(0),
         )?;
@@ -903,12 +962,12 @@ pub fn get_cache_stats(db: &Db) -> AppResult<CacheStats> {
     })
 }
 
-fn list_inflight_ingest_provider_tracks(db: &Db) -> AppResult<HashSet<(String, String)>> {
+fn list_inflight_ingest_keys(db: &Db) -> AppResult<HashSet<(String, String, String)>> {
     db.with(|conn| {
         let mut stmt = conn.prepare(
-            "SELECT provider, provider_track_id FROM audio_ingest_jobs WHERE state IN ('queued','running','retrying')",
+            "SELECT provider, provider_track_id, quality FROM audio_ingest_jobs WHERE state IN ('queued','running','retrying')",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let mut set = HashSet::new();
         for row in rows {
             set.insert(row?);
@@ -926,7 +985,7 @@ pub fn list_eviction_candidates(
     protected_provider_tracks: &HashSet<(String, String)>,
     active_registry: Option<&ActiveUseRegistry>,
 ) -> AppResult<Vec<AudioCacheEntry>> {
-    let inflight = list_inflight_ingest_provider_tracks(db)?;
+    let inflight = list_inflight_ingest_keys(db)?;
     let active_paths = active_registry.map(|r| r.snapshot_active_paths());
     let entries = list_entries(db)?;
     let mut candidates: Vec<AudioCacheEntry> = entries
@@ -936,7 +995,7 @@ pub fn list_eviction_candidates(
                 return false;
             }
             let key = (e.provider.clone(), e.provider_track_id.clone());
-            if protected_provider_tracks.contains(&key) || inflight.contains(&key) {
+            if protected_provider_tracks.contains(&key) || inflight.contains(&(key.0, key.1, e.quality.clone())) {
                 return false;
             }
             let p = PathBuf::from(&e.file_path);
@@ -985,15 +1044,14 @@ pub(crate) enum EvictAttemptOutcome {
 /// re-evaluate/repair quarantined records.
 fn quarantine_entry_after_blob_removed(
     db: &Db,
-    provider: &str,
-    provider_track_id: &str,
+    id: i64,
     reason: &str,
 ) -> bool {
     let now = now_unix();
     db.with(|conn| {
         conn.execute(
-            "UPDATE audio_cache_entries SET state = 'quarantined', failure_reason = ?1, updated_at = ?2, last_verified_at = ?2 WHERE provider = ?3 AND provider_track_id = ?4",
-            params![reason, now, provider, provider_track_id],
+            "UPDATE audio_cache_entries SET state = 'quarantined', failure_reason = ?1, updated_at = ?2, last_verified_at = ?2 WHERE id = ?3",
+            params![reason, now, id],
         )
         .map(|n| n > 0)
         .map_err(Into::into)
@@ -1011,10 +1069,11 @@ fn try_evict_entry_detailed(
     paths: &AudioCachePaths,
     provider: &str,
     provider_track_id: &str,
+    quality: &str,
     protected_provider_tracks: &HashSet<(String, String)>,
     active_registry: Option<&ActiveUseRegistry>,
 ) -> AppResult<EvictAttemptOutcome> {
-    let Some(entry) = get_entry(db, provider, provider_track_id)? else {
+    let Some(entry) = get_entry_variant(db, provider, provider_track_id, quality)? else {
         return Ok(EvictAttemptOutcome::Protected);
     };
     if entry.state != AudioCacheState::Ready || entry.pinned || entry.file_size <= 0 {
@@ -1024,8 +1083,8 @@ fn try_evict_entry_detailed(
     if protected_provider_tracks.contains(&key) {
         return Ok(EvictAttemptOutcome::Protected);
     }
-    let inflight = list_inflight_ingest_provider_tracks(db)?;
-    if inflight.contains(&key) {
+    let inflight = list_inflight_ingest_keys(db)?;
+    if inflight.contains(&(key.0, key.1, quality.into())) {
         return Ok(EvictAttemptOutcome::Protected);
     }
     let raw_path = PathBuf::from(&entry.file_path);
@@ -1066,8 +1125,8 @@ fn try_evict_entry_detailed(
     // Registry refcount state is unchanged by file deletion; delete DB row only after safe file handling.
     let deleted_res = db.with(|conn| {
         conn.execute(
-            "DELETE FROM audio_cache_entries WHERE provider = ?1 AND provider_track_id = ?2 AND state = 'ready' AND pinned = 0",
-            params![provider, provider_track_id],
+            "DELETE FROM audio_cache_entries WHERE id = ?1 AND state = 'ready' AND pinned = 0",
+            params![entry.id],
         )
         .map(|n| n > 0)
         .map_err(Into::into)
@@ -1081,8 +1140,7 @@ fn try_evict_entry_detailed(
             // missing blob is never treated as a valid Ready entry. Not reported as removed.
             let _ = quarantine_entry_after_blob_removed(
                 db,
-                provider,
-                provider_track_id,
+                entry.id,
                 "blob_removed_db_delete_failed",
             );
             Ok(EvictAttemptOutcome::Failed)
@@ -1104,6 +1162,7 @@ pub fn try_evict_entry(
         paths,
         provider,
         provider_track_id,
+        "legacy",
         protected_provider_tracks,
         active_registry,
     )? {
@@ -1156,6 +1215,7 @@ fn evict_ready_entries_to_target_detailed(
             paths,
             &candidate.provider,
             &candidate.provider_track_id,
+            &candidate.quality,
             protected_provider_tracks,
             active_registry,
         )? {
@@ -1190,6 +1250,7 @@ pub fn clear_eligible_cache_entries(
             paths,
             &entry.provider,
             &entry.provider_track_id,
+            &entry.quality,
             &protected,
             Some(active_registry),
         )? {
@@ -1630,7 +1691,7 @@ mod tests {
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
         let name: String = conn
             .query_row(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='audio_cache_entries'",
@@ -2112,7 +2173,7 @@ mod tests {
             let version: i32 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(version, 7);
+            assert_eq!(version, crate::db::SCHEMA_VERSION);
 
             let row: (String, String, Option<String>, String, i64, Option<String>, Option<String>, Option<i64>, Option<i64>, Option<String>, String, Option<String>, i64, i64, Option<i64>, Option<i64>, i64) = conn
                 .query_row(
@@ -2181,7 +2242,7 @@ mod tests {
             let version_after: i32 = conn
                 .query_row("PRAGMA user_version", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(version_after, 7);
+            assert_eq!(version_after, crate::db::SCHEMA_VERSION);
             let count_after: i64 = conn
                 .query_row("SELECT COUNT(*) FROM audio_cache_entries", [], |r| r.get(0))
                 .unwrap();
@@ -3288,6 +3349,8 @@ mod tests {
         // 1. Orphan partials
         let orphan = paths.partial.join("interrupted.part");
         fs::write(&orphan, b"partial").unwrap();
+        let interrupted = new_entry("yt", "interrupted", &orphan, 7, AudioCacheState::Partial, false);
+        record_entry(&db, &paths, &interrupted).unwrap();
         // 2. Ready entry with missing file
         let missing_path = build_final_path(&paths, "yt", "missing", "webm").unwrap();
         fs::create_dir_all(missing_path.parent().unwrap()).unwrap();
@@ -3346,7 +3409,8 @@ mod tests {
         assert_eq!(report.removed_partial_files, 1);
         assert_eq!(report.missing_ready_files, 1);
         assert_eq!(report.size_mismatch_records, 1);
-        assert!(report.quarantined_records >= 3);
+        assert_eq!(report.quarantined_records, 3);
+        assert_eq!(get_entry(&db, "yt", "interrupted").unwrap().unwrap().state, AudioCacheState::Quarantined);
         // Valid entry must remain playable
         assert!(
             get_playable_ready_entry(&db, &paths, "yt", "valid")

@@ -1,16 +1,8 @@
 import { create } from "zustand";
 import { supabaseApi } from "@/services/supabaseApi";
-import type {
-  SessionStatus,
-  SupabaseAuthResult,
-  SupabaseStatusResponse,
-  isAuthenticatedOnline,
-  isStoredSessionOffline,
-  isSessionInvalid,
-  isRefreshRequired,
-  isNoSession,
-  isNotConfigured,
-} from "@/types/auth";
+import { toast } from "@/services/toast";
+import type { AccountProvider, SessionStatus, SupabaseStatusResponse } from "@/types/auth";
+import { useNavigationStore } from "./navigationStore";
 
 interface AuthState {
   initialized: boolean;
@@ -20,15 +12,27 @@ interface AuthState {
     userId: string;
     email: string;
     name: string | null;
+    username?: string | null;
+    avatarUrl?: string | null;
+    provider?: AccountProvider | null;
+    createdAt?: string | null;
   } | null;
   error: string | null;
 
   /** Restore the session from the backend. Safe to call multiple times. */
   initialize: () => Promise<void>;
+  applyStatus: (status: SupabaseStatusResponse) => void;
+  refreshStatus: () => Promise<void>;
   signUp: (email: string, password: string, name?: string) => Promise<void>;
   signIn: (email: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
   clearError: () => void;
+  discordPendingUntil: number | null;
+  discordError: string | null;
+  discordWorking: boolean;
+  syncAuthCallbacks: () => Promise<void>;
+  signInWithDiscord: () => Promise<void>;
+  cancelDiscord: () => Promise<void>;
 }
 
 const initialState = {
@@ -37,53 +41,68 @@ const initialState = {
   session_status: "not_configured" as SessionStatus,
   user: null,
   error: null,
+  discordPendingUntil: null,
+  discordError: null,
+  discordWorking: false,
 };
+
+let restoreRequest: symbol | undefined;
 
 export const useAuthStore = create<AuthState>((set, get) => ({
   ...initialState,
 
-  initialize: async () => {
-    const { initialized, loading } = get();
-    if (initialized || loading) return;
+  applyStatus: (status) => {
+    restoreRequest = undefined;
+    set({
+      initialized: true,
+      loading: false,
+      session_status: status.session_status,
+      user: status.session_status === "authenticated_online" && status.user_id
+        ? { userId: status.user_id, email: status.email ?? "", name: status.name, username: status.username, avatarUrl: status.avatar_url, provider: status.provider, createdAt: status.created_at }
+        : null,
+      error: null,
+    });
+  },
 
+  refreshStatus: async () => {
+    if (get().loading) return;
+
+    const request = Symbol();
+    restoreRequest = request;
     set({ loading: true, error: null });
     try {
       const status = await supabaseApi.status();
+      if (restoreRequest === request) get().applyStatus(status);
+    } catch (error) {
+      if (restoreRequest !== request) return;
+      restoreRequest = undefined;
       set({
         initialized: true,
         loading: false,
-        session_status: status.session_status,
-        user:
-          status.session_status === "authenticated_online" && status.user_id
-            ? {
-                userId: status.user_id,
-                email: status.email ?? "",
-                name: status.name,
-              }
-            : null,
-        error: null,
-      });
-    } catch (err) {
-      // Supabase may be unavailable — do not block app startup.
-      // Preserve any previously known stored-session state rather than
-      // overwriting with "not authenticated" on a transient failure.
-      set({
-        initialized: true,
-        loading: false,
-        session_status: "stored_session_offline" as SessionStatus,
+        session_status: "restore_failed",
         user: null,
-        error: err instanceof Error ? err.message : String(err),
+        error: error instanceof Error ? error.message : String(error),
       });
     }
   },
 
+  initialize: async () => {
+    if (!get().initialized) await get().refreshStatus();
+  },
+
   signUp: async (email, password, name) => {
-    const { loading } = get();
-    if (loading) return;
+    const { loading, discordPendingUntil, discordWorking, user } = get();
+    if (loading || discordPendingUntil || discordWorking) return;
 
     set({ loading: true, error: null });
     try {
-      const result = await supabaseApi.signUp(email, password);
+      const result = await supabaseApi.signUp(email, password, name);
+      // A confirmed deep link can complete while the form is submitting.
+      if (get().user !== user) return;
+      if (result.connected && result.profile) {
+        get().applyStatus(result.profile);
+        return;
+      }
       set({
         loading: false,
         session_status: result.connected
@@ -95,17 +114,22 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         error: null,
       });
     } catch (err) {
+      if (get().user !== user) return;
       set({ loading: false, error: err instanceof Error ? err.message : String(err) });
     }
   },
 
   signIn: async (email, password) => {
-    const { loading } = get();
-    if (loading) return;
+    const { loading, discordPendingUntil, discordWorking } = get();
+    if (loading || discordPendingUntil || discordWorking) return;
 
     set({ loading: true, error: null });
     try {
       const result = await supabaseApi.signIn(email, password);
+      if (result.connected && result.profile) {
+        get().applyStatus(result.profile);
+        return;
+      }
       set({
         loading: false,
         session_status: result.connected
@@ -135,7 +159,65 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         error: null,
       });
     } catch (err) {
-      set({ loading: false, error: err instanceof Error ? err.message : String(err) });
+      // A server-side logout failure can still leave the keyring empty.
+      const error = err instanceof Error ? err.message : String(err);
+      set({ loading: false });
+      await get().refreshStatus();
+      const statusError = get().error;
+      set({ error: statusError ? `${error} Could not confirm local sign-out: ${statusError}` : error });
+    }
+  },
+
+  syncAuthCallbacks: async () => {
+    try {
+      const progress = await supabaseApi.authProgress();
+      if (!progress) return;
+      set({ discordPendingUntil: progress.pending_until });
+      if (progress.error) {
+        set({ discordError: progress.error });
+        const { history, index } = useNavigationStore.getState();
+        if (history[index].page !== "auth") toast(progress.error, "error");
+      }
+      const email = progress.email_confirmation;
+      if (email?.error) toast(email.error, "error");
+      const session = email?.session ?? progress.session;
+      if (session) {
+        if (progress.session) set({ discordError: null });
+        get().applyStatus(session);
+        const { history, index, back } = useNavigationStore.getState();
+        if (history[index].page === "auth") back();
+        toast(email?.session ? "Email confirmed. You’re signed in." : "Signed in with Discord.", "success");
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      set({ discordError: message });
+    }
+  },
+
+  signInWithDiscord: async () => {
+    const { loading, discordWorking, discordPendingUntil } = get();
+    if (loading || discordWorking || discordPendingUntil) return;
+    set({ discordWorking: true, discordError: null });
+    try {
+      await supabaseApi.signInWithDiscord();
+    } catch (error) {
+      set({ discordError: error instanceof Error ? error.message : String(error) });
+    } finally {
+      await get().syncAuthCallbacks();
+      set({ discordWorking: false });
+    }
+  },
+
+  cancelDiscord: async () => {
+    if (get().discordWorking) return;
+    set({ discordWorking: true, discordError: null });
+    try {
+      await supabaseApi.cancelDiscord();
+      await get().syncAuthCallbacks();
+    } catch (error) {
+      set({ discordError: error instanceof Error ? error.message : String(error) });
+    } finally {
+      set({ discordWorking: false });
     }
   },
 

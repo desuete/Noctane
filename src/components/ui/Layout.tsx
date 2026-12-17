@@ -19,7 +19,7 @@ export function SectionTitle({ children, count }: { children: ReactNode; count?:
 
 export function CardGrid({ children }: { children: ReactNode }) {
   return (
-    <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-x-5 gap-y-7">
+    <div className="music-release-grid">
       {children}
     </div>
   );

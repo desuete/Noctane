@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { useSettingsStore } from "@/store/settingsStore";
 import type { ProviderId } from "@/types/catalog";
 
 export type Route =
@@ -63,7 +64,7 @@ interface NavigationState {
 }
 
 export const useNavigationStore = create<NavigationState>((set, get) => ({
-  history: [{ page: "home" }],
+  history: [{ page: useSettingsStore.getState().startupPage }],
   index: 0,
   query: "",
 

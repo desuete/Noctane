@@ -1,5 +1,6 @@
+import { NoctaneMark } from "@/components/ui/NoctaneMark";
 import { useEffect, useId, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
-import { CircleArrowDown, FolderPlus, Heart, Home, Inbox, LibraryBig, ListMusic, Loader2, Search, Settings, UserRound } from "lucide-react";
+import { FolderPlus, Heart, Home, Inbox, LibraryBig, ListMusic, Loader2, PanelLeftClose, PanelLeftOpen, Search, Settings, UserRound } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Artwork } from "@/components/ui/Artwork";
 import { useImportStore } from "@/store/importStore";
@@ -11,18 +12,17 @@ const NAV_ITEMS = [
   { id: "home", label: "Home", icon: Home, route: { page: "home" } },
   { id: "search", label: "Search", icon: Search, route: { page: "search" } },
   { id: "library", label: "Your Library", icon: LibraryBig, route: { page: "library" } },
-  { id: "playlists", label: "Playlists", icon: ListMusic, route: { page: "playlists" } },
   { id: "liked", label: "Liked Songs", icon: Heart, route: { page: "liked" } },
+  { id: "playlists", label: "Playlists", icon: ListMusic, route: { page: "playlists" } },
 ] satisfies { id: SectionId; label: string; icon: LucideIcon; route: Route }[];
 
 type RailButtonProps = Omit<ComponentPropsWithoutRef<"button">, "type" | "className"> & { label: string };
 
 function RailButton({ label, children, ...props }: RailButtonProps) {
   return (
-    <button type="button" className="sidebar-button" aria-label={label} {...props}>
+    <button type="button" className="sidebar-button" title={label} aria-label={label} {...props}>
       {children}
       <span className="sidebar-visible-name" aria-hidden="true">{label}</span>
-      <span className="sidebar-tooltip" aria-hidden="true">{label}</span>
     </button>
   );
 }
@@ -118,7 +118,7 @@ function PlaylistShortcuts({ currentId, onNavigate }: { currentId?: number; onNa
 }
 
 function ProfileButton({ active, onNavigate }: { active: SectionId; onNavigate?: () => void }) {
-  const displayName = useAuthStore((s) => s.user?.name?.trim());
+  const displayName = useAuthStore((s) => s.user && (s.user.name?.trim() || s.user.username || "Noctane profile"));
   const initials = displayName?.split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0]).join("").toUpperCase();
 
   return (
@@ -149,16 +149,23 @@ function ProfileButton({ active, onNavigate }: { active: SectionId; onNavigate?:
 }
 
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
+  const [collapsed, setCollapsed] = useState(false);
+  const Toggle = collapsed ? PanelLeftOpen : PanelLeftClose;
+  const toggleLabel = collapsed ? "Expand sidebar" : "Collapse sidebar";
   const route = useRoute();
   const active = route.page === "songs" || route.page === "artists" || route.page === "albums" || route.page === "artist" || route.page === "album"
     ? "library"
     : sectionOf(route);
 
   return (
-    <aside className="app-sidebar">
+    <aside className="app-sidebar" data-collapsed={collapsed || undefined}>
       <div className="sidebar-identity" data-tauri-drag-region>
-        <img className="sidebar-brand" src="/artwork/moon-mark.svg" alt="Noctane" width={42} height={42} draggable={false} />
-        <span className="sidebar-wordmark" aria-hidden="true">Noctane</span>
+        <NoctaneMark className="sidebar-brand" />
+        <span className="sidebar-wordmark" translate="no">Noctane</span>
+        <button type="button" className="topbar-arrow sidebar-toggle" title={toggleLabel} aria-label={toggleLabel}
+          aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
+          <Toggle size={17} aria-hidden="true" />
+        </button>
       </div>
 
       <nav className="sidebar-nav" aria-label="Main navigation">
@@ -173,9 +180,6 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
             {id === "playlists" && <PlaylistShortcuts currentId={route.page === "playlist" ? route.id : undefined} onNavigate={onNavigate} />}
           </div>
         ))}
-        <RailButton label="Downloads" disabled title="Manual downloads are unavailable">
-          <CircleArrowDown size={21} aria-hidden="true" />
-        </RailButton>
       </nav>
 
       <div className="sidebar-footer">

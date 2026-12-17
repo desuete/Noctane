@@ -22,34 +22,18 @@
 }
 .collection-heading h1 {
   color: var(--color-fg);
-  font: 500 var(--text-display)/1.12 var(--font-display);
+  font: 740 var(--text-display)/1.12 var(--font-display);
   letter-spacing: -.025em;
 }
 .collection-count { color: var(--color-fg-dim); font-size: var(--text-metadata); font-variant-numeric: tabular-nums; }
-.collection-switcher {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  padding-bottom: var(--space-3);
-  border-bottom: 1px solid var(--color-line);
+.collection-layout button {
+  display: grid; place-items: center; min-height: 36px; border-radius: var(--radius-control);
+  color: var(--color-fg-dim); transition: background-color var(--motion-feedback), color var(--motion-feedback);
 }
-.collection-switcher button, .collection-layout button {
-  display: inline-flex;
-  min-height: 40px;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
-  border: 1px solid transparent;
-  border-radius: var(--radius-control);
-  color: var(--color-fg-dim);
-  font-size: .875rem;
-  transition: background-color var(--motion-feedback) var(--ease-ui-out), color var(--motion-feedback) var(--ease-ui-out);
-}
-.collection-switcher button { padding-inline: var(--space-3); }
-.collection-switcher button span { color: var(--color-fg-dim); font-size: .75rem; font-variant-numeric: tabular-nums; }
-.collection-switcher button:is(:hover, :focus-visible), .collection-layout button:is(:hover, :focus-visible) { background: var(--color-hover); color: var(--color-fg); }
-.collection-switcher button[aria-pressed="true"], .collection-layout button[aria-pressed="true"] { border-color: var(--color-line); background: var(--color-elevated); color: var(--color-fg); }
-.collection-switcher button[aria-pressed="true"] svg, .collection-layout button[aria-pressed="true"] svg { color: var(--color-accent); }
+.collection-layout button:hover { color: var(--color-fg); background: var(--color-hover); }
+.collection-layout button[aria-pressed="true"] { color: var(--color-accent); background: var(--selected-gradient); }
+.collection-toolbar select { padding: 8px 12px; }
+.collection-toolbar .collection-filter { margin-right: auto; }
 .collection-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .collection-filter {
   display: flex;
@@ -69,18 +53,16 @@
 .collection-filter:focus-within { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .collection-layout { display: flex; flex: none; gap: var(--space-1); }
 .collection-layout button { width: 40px; }
-.collection-page-scroll { padding-top: var(--space-3); }
-.collection-grid { grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 192px)); }
+.collection-page-scroll { padding-top: var(--space-5); }
+.collection-grid { grid-template-columns: repeat(auto-fill, minmax(min(166px, 100%), 1fr)); }
 .collection-artist-grid .media-card-cover { border-radius: 50%; }
 .collection-section > .music-section-heading { margin-bottom: var(--space-3); }
 
 .collection-playlists { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(268px, 100%), 1fr)); gap: var(--space-3); }
-.collection-album-list { display: grid; max-width: 46rem; gap: var(--space-2); }
+.collection-album-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(345px, 100%), 1fr)); gap: var(--space-2); }
 .collection-album-list .media-card, .collection-playlists .media-card {
   position: relative;
-  border: 1px solid var(--color-line);
   border-radius: var(--radius-media);
-  background: var(--color-surface);
   content-visibility: visible;
 }
 .collection-album-list .media-card-action, .collection-playlists .media-card-action {
@@ -106,6 +88,7 @@
   flex: 1;
   flex-direction: column;
   padding: var(--space-3) var(--workspace-gutter) var(--space-2);
+  overflow: auto;
 }
 .collection-track-section .music-section-heading { flex: none; gap: var(--space-3); padding-bottom: var(--space-2); }
 .collection-track-section .collection-filter { width: min(100%, 17rem); }
@@ -116,8 +99,8 @@
   display: grid;
   place-items: center;
   border-radius: var(--radius-panel);
-  background: var(--color-elevated);
-  color: var(--color-maple);
+  background: var(--color-action);
+  color: var(--color-on-action);
 }
 .liked-cover svg { width: 42%; height: auto; fill: currentColor; stroke-width: 1.25; }
 .playlist-collage {
@@ -140,3 +123,22 @@
 @container collection-page (width < 900px) {
   .collection-chrome { gap: var(--space-3); padding-top: var(--space-4); }
 }
+
+.playlist-editor { display: grid; gap: var(--space-4); padding: var(--space-6); }
+.playlist-editor label { display: grid; gap: var(--space-2); color: var(--color-fg-dim); font-size: .875rem; }
+.playlist-editor h2 { font-size: var(--text-section-heading); font-weight: 650; overflow-wrap: anywhere; }
+.playlist-editor .app-input { padding: 11px 14px; }
+.playlist-editor textarea { resize: vertical; min-height: 90px; }
+.playlist-picker { display: grid; grid-template-columns: minmax(0, 1fr); overflow-y: auto; max-height: 48vh; scrollbar-width: thin; }
+.playlist-picker button { justify-content: start; text-align: left; height: auto; min-height: 40px; overflow-wrap: anywhere; }
+.playlist-picker p { padding: var(--space-3); font-size: var(--text-metadata); color: var(--color-fg-dim); }
+.saved-tracks { overflow-y: auto; }
+.saved-tracks li {
+  display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) auto 3rem;
+  gap: var(--space-3); align-items: center; padding: 7px; color: var(--color-fg-dim); font-size: .875rem;
+  border-radius: var(--radius-control);
+}
+.saved-tracks li:hover { background: var(--color-surface); }
+.saved-tracks li > button:first-child { display: flex; align-items: center; gap: var(--space-3); color: var(--color-fg); font-weight: 560; }
+.saved-tracks li > button:first-child:hover { color: var(--color-accent); }
+.saved-tracks li > span:last-child { text-align: right; font-variant-numeric: tabular-nums; }

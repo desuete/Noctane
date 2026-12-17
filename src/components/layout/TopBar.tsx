@@ -70,12 +70,13 @@ export function TopBar({ onCloseNowPlaying }: { onCloseNowPlaying?: () => void }
         </NavArrow>
       </div>
 
-      <button type="button" className="topbar-jump" aria-label="Search music or jump to a page" onClick={openCommandPalette}>
-        <Search size={21} aria-hidden="true" />
-        <span>Search for songs, artists, albums or YouTube Music…</span>
-      </button>
       {scoped && <ScopeTabs />}
       <div className="topbar-drag" data-tauri-drag-region />
+      <button type="button" className="topbar-jump" aria-label="Search music or jump to a page" onClick={openCommandPalette}>
+        <Search size={16} aria-hidden="true" />
+        <span>Jump to…</span>
+        <kbd aria-hidden="true">Ctrl K</kbd>
+      </button>
       <button type="button" className="topbar-arrow topbar-inbox" aria-label="Notifications and inbox" title="Inbox" onClick={() => {
         onCloseNowPlaying?.();
         navigate({ page: "inbox" });

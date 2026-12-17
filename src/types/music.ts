@@ -40,6 +40,7 @@ export interface Album {
 }
 
 export interface Playlist {
+  description?: string;
   id: number;
   name: string;
   createdAt: number;

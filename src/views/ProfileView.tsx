@@ -1,6 +1,9 @@
+import { SavedTracks } from "@/components/library/SavedTracks";
+import { useListeningHistoryStore } from "@/store/listeningHistoryStore";
+import { AccountIdentity } from "@/components/ui/AccountIdentity";
 import { Button } from "@/components/ui/Button";
 import { useState, useMemo } from "react";
-import { Music, Disc3, ListMusic, Heart, LogOut } from "lucide-react";
+import { Music, Disc3, ListMusic, Heart, LogOut, Settings2 } from "lucide-react";
 import { GlassPanel } from "@/components/ui/GlassPanel";
 import { Artwork } from "@/components/ui/Artwork";
 import { EntityLink } from "@/components/library/EntityLink";
@@ -38,13 +41,15 @@ const TAB_ICONS: Record<ProfileTab, typeof Music> = {
 };
 
 export function ProfileView({ id }: { id: string }) {
+  const history = useListeningHistoryStore((s) => s.tracks);
   const [activeTab, setActiveTab] = useState<ProfileTab>("overview");
 
-  const { session_status, user, error, signOut } = useAuthStore(
+  const { session_status, user, error, loading, signOut } = useAuthStore(
     useShallow((s) => ({
       session_status: s.session_status,
       user: s.user,
       error: s.error,
+      loading: s.loading,
       signOut: s.signOut,
     })),
   );
@@ -87,7 +92,7 @@ export function ProfileView({ id }: { id: string }) {
       <EmptyState
         icon={Music}
         title="Public profile unavailable"
-        description="This build has no public profile lookup or social data service."
+        description="Only your own profile is available on this device."
         action={<button type="button" onClick={() => navigate({ page: "home" })} className="rounded-lg bg-elevated px-4 py-2 text-sm">Go home</button>}
       />
     );
@@ -97,36 +102,25 @@ export function ProfileView({ id }: { id: string }) {
     <div className="lovable-profile profile-page flex h-full flex-col bg-app text-fg">
       <div className="flex min-w-0 flex-col">
         <div className="profile-header">
-          <div className="relative z-20 shrink-0">
-            <Artwork
-              path={null}
-              kind="artist"
-              className="profile-cover"
-            />
+          <AccountIdentity profile />
+          <div className="account-actions">
+            <Button onClick={() => navigate({ page: "settings" })}><Settings2 size={16} aria-hidden="true" />Account settings</Button>
+            {isAuthenticatedOnline(session_status) && (
+              <Button variant="ghost" disabled={loading} onClick={() => void signOut()}>
+                <LogOut size={16} aria-hidden="true" />Sign out
+              </Button>
+            )}
           </div>
-
-          <div className="flex-1 min-w-0">
-            <h1 className="app-page-heading">{user?.name || "Local listener"}</h1>
-            <p className="mt-1 text-sm text-fg-dim break-all">{user ? `@${user.userId} · ${user.email}` : "Local profile · This device"}</p>
-            <p className="mt-2 text-sm text-fg-dim">{error || "Public bio and profile editing require a profile service."}</p>
-          </div>
-          <Button onClick={() => navigate({ page: "settings" })}>Account settings</Button>
+          {error && <p role="status" className="w-full text-sm text-danger">{error}</p>}
         </div>
 
         <div className="profile-summary">
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-line pb-4 text-sm">
             <span><b className="text-fg">{playlists.length}</b> Playlists</span>
             <span><b className="text-fg">{Object.keys(ratings).length}</b> Ratings</span>
-            <span className="text-fg-faint">Follower and following counts need the social backend.</span>
-          </div>
-        </div>
-
-        <div>
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-            <StatCard label="Songs" value={tracks.length} icon={<Music className="h-5 w-5 text-accent" />} />
-            <StatCard label="Artists" value={artists.length} icon={<Disc3 className="h-5 w-5 text-accent" />} />
-            <StatCard label="Albums" value={albums.length} icon={<ListMusic className="h-5 w-5 text-accent" />} />
-            <StatCard label="Playlists" value={playlists.length} icon={<Heart className="h-5 w-5 text-accent" />} />
+            <span>{pluralize(tracks.length, "song")}</span>
+            <span>{pluralize(artists.length, "artist")}</span>
+            <span>{pluralize(albums.length, "album")}</span>
           </div>
         </div>
 
@@ -232,11 +226,8 @@ export function ProfileView({ id }: { id: string }) {
             </div>
           )}
           {activeTab === "activity" && (
-            <div className="flex flex-1 flex-col items-center justify-center py-12 text-center">
-              <Heart className="h-12 w-12 text-fg-faint mb-4" />
-              <h3 className="text-lg font-bold text-fg">Listening activity unavailable</h3>
-              <p className="max-w-md text-sm text-fg-faint">No listening-history or social activity store is configured in this build.</p>
-            </div>
+            history.length ? <SavedTracks tracks={history} /> :
+              <EmptyState icon={Heart} title="No recent plays" description="Songs you play outside a private session will appear here." />
           )}
           {activeTab === "ratings" && (
             <div className="space-y-6">
@@ -285,22 +276,7 @@ export function ProfileView({ id }: { id: string }) {
           )}
         </div>
 
-        {isAuthenticatedOnline(session_status) && <div className="px-8 py-3"><button type="button" onClick={() => void signOut()} className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-fg-dim hover:bg-white/5 hover:text-fg"><LogOut className="h-4 w-4" />Sign out</button></div>}
       </div>
     </div>
-  );
-}
-
-function StatCard({ label, value, icon }: { label: string; value: number; icon: React.ReactNode }) {
-  return (
-    <GlassPanel className="p-4 flex items-center gap-3">
-      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-accent/10 text-accent">
-        {icon}
-      </div>
-      <div className="flex flex-col">
-        <span className="text-xs text-fg-faint">{label}</span>
-        <span className="text-lg font-bold text-fg">{value}</span>
-      </div>
-    </GlassPanel>
   );
 }

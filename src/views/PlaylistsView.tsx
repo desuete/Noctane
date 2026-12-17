@@ -1,3 +1,4 @@
+import { PlaylistEditor } from "@/components/library/PlaylistEditor";
 import { CollectionFilter, CollectionHeader, PlaylistCollection } from "@/components/library/CollectionBrowse";
 import { PageScroll } from "@/components/ui/Layout";
 import { useLibraryStore } from "@/store/libraryStore";
@@ -18,7 +19,7 @@ function PlaylistsContent() {
   const query = useNavigationStore((state) => state.query).trim();
   return (
     <PageScroll className="music-page collection-standalone">
-      <CollectionHeader title="Playlists"><span className="collection-count">{pluralize(playlists.length, "playlist")}</span></CollectionHeader>
+      <CollectionHeader title="Playlists"><span className="collection-count">{pluralize(playlists.length, "playlist")}</span><PlaylistEditor /></CollectionHeader>
       {playlists.length > 0 && <CollectionFilter label="Filter playlists" />}
       <PlaylistCollection playlists={playlists} query={query} />
     </PageScroll>

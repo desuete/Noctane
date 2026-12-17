@@ -3,6 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useLibraryStore } from "@/store/libraryStore";
 import { useNavigationStore } from "@/store/navigationStore";
 import { useScopeStore } from "@/store/scopeStore";
+import { useSearchHistory } from "@/store/searchHistory";
+import { usePlayerStore } from "@/store/playerStore";
+import { libraryApi } from "@/services/libraryApi";
+import type { Track } from "@/types/music";
 import type { CatalogArtist, SearchResults } from "@/types/catalog";
 import { SearchView } from "./SearchView";
 import { useOnlineSearch } from "./online/useOnlineSearch";
@@ -37,10 +41,32 @@ beforeEach(() => {
   useNavigationStore.setState({ ...useNavigationStore.getInitialState(), query: "rotation" });
   useLibraryStore.setState(useLibraryStore.getInitialState());
   useScopeStore.setState({ scope: "local" });
+  useSearchHistory.setState({ terms: [] });
   reload.mockClear();
 });
 
 describe("Phase 2 Search", () => {
+  it("keeps keyboard focus useful when selecting, removing and clearing recent searches", () => {
+    useNavigationStore.setState({ query: "" });
+    useSearchHistory.setState({ terms: ["first", "second", "third"] });
+    searchState({ data: emptyResults("second") });
+    render(<SearchView />);
+    const input = screen.getByRole("searchbox");
+    const button = (name: string) => screen.getByRole("button", { name });
+
+    fireEvent.click(button("Remove first"));
+    expect(button("Remove second")).toHaveFocus();
+    expect(screen.queryByText("first")).not.toBeInTheDocument();
+    fireEvent.click(button("second"));
+    expect(input).toHaveValue("second");
+    expect(input).toHaveFocus();
+    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.click(button("Clear all"));
+    expect(input).toHaveFocus();
+    expect(screen.getByRole("status")).toHaveTextContent("Search your library");
+    expect(useSearchHistory.getState().terms).toEqual([]);
+  });
+
   it("keeps outdated results hidden while allowing the new search to be retried", () => {
     searchState({ query: "previous", data: { ...emptyResults("previous"), artists: [artist] } });
     const view = render(<SearchView />);
@@ -60,11 +86,35 @@ describe("Phase 2 Search", () => {
     searchState({ data: { ...emptyResults("rotation"), artists } });
     render(<SearchView />);
     expect(screen.getAllByRole("button", { name: /^Artist \d$/ })).toHaveLength(3);
-    fireEvent.click(screen.getByRole("button", { name: "All artists" }));
+    expect(screen.getByRole("heading", { name: /^Artists\s*4$/ })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "See all artists" }));
     const { history, index, query } = useNavigationStore.getState();
     expect(history[index]).toEqual({ page: "artists" });
     expect(query).toBe("rotation");
     expect(useScopeStore.getState().scope).toBe("online");
+  });
+
+  it("plays only the clicked local result and clears the query", async () => {
+    const track: Track = {
+      id: 1, title: "Rotation", filePath: "/music/rotation.mp3", source: "local", sourceRef: "/music/rotation.mp3",
+      artistId: null, artistName: null, albumId: null, albumTitle: null, trackNumber: null, discNumber: null,
+      durationMs: 120000, year: null, genre: null, artworkPath: null, addedAt: 0, liked: false,
+    };
+    vi.mocked(libraryApi.searchTracks).mockResolvedValueOnce([track, { ...track, id: 2, title: "Rotation II" }]);
+    searchState({ data: emptyResults("rotation") });
+    const originalPlayQueue = usePlayerStore.getState().playQueue;
+    const playQueue = vi.fn();
+    usePlayerStore.setState({ playQueue });
+    try {
+      render(<SearchView />);
+      fireEvent.click(await screen.findByRole("button", { name: "Rotation" }));
+      expect(playQueue).toHaveBeenCalledWith([expect.objectContaining({ id: "local:1" })], 0);
+      fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+      expect(screen.getByRole("searchbox", { name: "Search music" })).toHaveFocus();
+      expect(useNavigationStore.getState().query).toBe("");
+    } finally {
+      usePlayerStore.setState({ playQueue: originalPlayQueue });
+    }
   });
 
   it("finds matching local playlists even when there are no online matches", () => {

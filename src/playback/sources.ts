@@ -68,8 +68,9 @@ export function catalogQueue(tracks: CatalogTrack[]): PlayerTrack[] {
 /** Plays a list of local tracks starting at `index` (tracks without a file are skipped). */
 export function playLocalTracks(tracks: Track[], index: number) {
   const queue = localQueue(tracks);
-  const start = queue.findIndex((t) => t.id === `local:${tracks[index]?.id}`);
-  if (start >= 0) usePlayerStore.getState().playQueue(queue, start);
+  if (!tracks[index]?.filePath) return;
+  const start = tracks.slice(0, index).filter((item) => item.filePath).length;
+  if (start < queue.length) usePlayerStore.getState().playQueue(queue, start);
 }
 
 /** Plays a single catalog track in a fresh queue, then lets autoplay fill in recommendations. */

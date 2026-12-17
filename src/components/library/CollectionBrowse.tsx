@@ -29,7 +29,7 @@ export function CollectionFilter({ label }: { label: string }) {
 export function PlaylistCollection({ playlists, query }: { playlists: Playlist[]; query: string }) {
   const visible = query ? playlists.filter((playlist) => matchesText(query, playlist.name)) : playlists;
   if (!playlists.length) {
-    return <EmptyState icon={ListMusic} title="No playlists yet" description="Saved playlists appear here. Playlist editing is unavailable in this build." />;
+    return <EmptyState icon={ListMusic} title="No playlists yet" description="Choose New playlist to start a collection of your own." />;
   }
   if (!visible.length) {
     return <EmptyState icon={ListMusic} title="No matching playlists" description={`Nothing matches “${query}”.`} />;

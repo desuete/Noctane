@@ -36,3 +36,10 @@ noctane_err.txt
 noctane_out.txt
 stderr.txt
 stdout.txt
+
+# Playwright
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+/playwright/.auth/

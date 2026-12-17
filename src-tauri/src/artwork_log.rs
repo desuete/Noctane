@@ -9,7 +9,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
@@ -17,7 +17,6 @@ use chrono::{DateTime, Utc};
 
 const MAX_LOG_SIZE: u64 = 10 * 1024 * 1024; // 10 MB
 const MAX_ROTATED_FILES: usize = 3;
-const LOG_DIR_NAME: &str = "com.noctane.musicplayer";
 const LOG_SUBDIR: &str = "logs";
 const LOG_FILE_NAME: &str = "artwork-debug.log";
 
@@ -28,11 +27,8 @@ pub struct ArtworkLog {
 }
 
 impl ArtworkLog {
-    pub fn new() -> std::io::Result<Self> {
-        let appdata = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir());
-        let log_dir = appdata.join(LOG_DIR_NAME).join(LOG_SUBDIR);
+    pub fn new(data_dir: &Path) -> std::io::Result<Self> {
+        let log_dir = data_dir.join(LOG_SUBDIR);
         fs::create_dir_all(&log_dir)?;
 
         let log_path = log_dir.join(LOG_FILE_NAME);
@@ -50,6 +46,7 @@ impl ArtworkLog {
 
     /// Write one entry to the log file with a timestamp. Rotates if needed.
     pub fn log(&self, stage: &str, details: &str) {
+        if !crate::settings::log_event(true, stage) { return; }
         let dt: DateTime<Utc> = SystemTime::now().into();
         let timestamp = dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         let line = format!("{}|{}|{}\n", timestamp, stage, details);
@@ -113,8 +110,8 @@ impl ArtworkLog {
 static ARTWORK_LOG: OnceLock<ArtworkLog> = OnceLock::new();
 
 /// Initialize the global artwork log (called once from lib.rs setup).
-pub fn init() -> std::io::Result<()> {
-    ARTWORK_LOG.set(ArtworkLog::new()?).map_err(|_| {
+pub fn init(data_dir: &Path) -> std::io::Result<()> {
+    ARTWORK_LOG.set(ArtworkLog::new(data_dir)?).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "artwork log already initialized",
@@ -136,7 +133,9 @@ pub fn log_artwork(stage: &str, details: &str) {
 
 /// Write an entry and also print to stderr (for development visibility).
 pub fn log_artwork_verbose(stage: &str, details: &str) {
-    eprintln!("[noctane:diag:artwork] {} | {}", stage, details);
+    if crate::settings::log_developer_details() {
+        eprintln!("[noctane:diag:artwork] {stage} | {details}");
+    }
     if let Some(log) = ARTWORK_LOG.get() {
         log.log(stage, details);
     }
@@ -159,27 +158,10 @@ pub fn artwork_log_write(req: ArtworkLogEntryRequest) {
 
 /// Open the artwork debug log file in Notepad.
 #[tauri::command]
-pub fn artwork_log_open() -> Result<String, String> {
-    if let Some(log) = ARTWORK_LOG.get() {
-        let path = log.log_path().clone();
-        let path_str = path.to_string_lossy().to_string();
-        let path_clone = path;
-        tauri::async_runtime::spawn(async move {
-            #[cfg(target_os = "windows")]
-            {
-                let _ = std::process::Command::new("notepad")
-                    .arg(&path_clone)
-                    .spawn();
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let _ = std::process::Command::new("xdg-open")
-                    .arg(&path_clone)
-                    .spawn();
-            }
-        });
-        Ok(path_str)
-    } else {
-        Err("artwork log not initialized".into())
-    }
+pub fn artwork_log_open(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri_plugin_opener::OpenerExt;
+    let logger = get().ok_or("Log file is unavailable.")?;
+    let path = logger.log_path().to_string_lossy().to_string();
+    app.opener().open_path(&path, None::<&str>).map_err(|error| error.to_string())?;
+    Ok(path)
 }

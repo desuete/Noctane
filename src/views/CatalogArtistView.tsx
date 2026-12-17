@@ -195,6 +195,7 @@ function Discography({
 }
 
 export function CatalogArtistView({ provider, id }: { provider: ProviderId; id: string }) {
+  const [showAll, setShowAll] = useState(false);
   const cacheKey = artistCacheKey(provider, id);
   const cached = detailCache.get<ArtistDetail>(cacheKey);
 
@@ -272,8 +273,12 @@ export function CatalogArtistView({ provider, id }: { provider: ProviderId; id: 
         )}
       />
       {topTracks.length > 0 && (
-        <MusicSection title="Top tracks" count={topTracks.length}>
-          <CatalogTrackList tracks={topTracks} columns={{ album: true }} numbered presentation="music" />
+        <MusicSection title="Popular tracks" count={topTracks.length} action={topTracks.length > 5 && (
+          <Button variant="ghost" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+            {showAll ? "Show fewer" : "Show all"}
+          </Button>
+        )}>
+          <CatalogTrackList tracks={showAll ? topTracks : topTracks.slice(0, 5)} columns={{ album: true }} numbered presentation="music" />
         </MusicSection>
       )}
 

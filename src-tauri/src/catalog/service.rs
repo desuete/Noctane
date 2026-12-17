@@ -333,6 +333,14 @@ impl Catalog {
             .collect()
     }
 
+    pub(crate) fn require_enabled(&self, id: ProviderId) -> AppResult<()> {
+        if self.config.snapshot().is_enabled(id) {
+            Ok(())
+        } else {
+            Err(AppError::Provider(format!("{} is turned off in Settings", self.registry.get(id).meta().name)))
+        }
+    }
+
     /// The provider, only if it may be used right now.
     fn ready_provider(&self, id: ProviderId) -> AppResult<(Arc<dyn Provider>, config::Settings)> {
         let s = self.config.snapshot();
@@ -414,7 +422,10 @@ impl Catalog {
                 p.meta().name
             )));
         }
-        let outcome = p.check(&s).await;
+        let outcome = match id {
+            ProviderId::YouTubeMusic => p.home_feed(&s).await.map(|_| ()),
+            _ => p.check(&s).await,
+        };
         self.record(
             id,
             &outcome
@@ -624,6 +635,7 @@ impl Catalog {
     // ------------------------------------------------------------------ home
 
     pub async fn home(&self, force: bool) -> AppResult<Cached<HomeFeed>> {
+        self.require_enabled(ProviderId::YouTubeMusic)?;
         self.load("home", HOME_TTL, force, || self.build_home())
             .await
     }
@@ -699,7 +711,17 @@ impl Catalog {
         if query.is_empty() {
             return Err(AppError::Provider("Type something to search for".into()));
         }
-        let key = format!("search:{}", normalize(&query));
+        let settings = self.config.snapshot();
+        if self.registry.ready(&settings).is_empty() {
+            return Err(AppError::Provider("No music providers are enabled and configured.".into()));
+        }
+        let providers = self.registry.ready(&settings);
+        let scope = providers.iter().map(|provider| provider.meta().id.as_str()).collect::<Vec<_>>().join("+");
+        let key = if scope == ProviderId::YouTubeMusic.as_str() {
+            format!("search:{}", normalize(&query))
+        } else {
+            format!("search:{scope}:{}", normalize(&query))
+        };
 
         // Fast path: SQLite cache.
         if let Ok(Some(cached)) = self.try_search_cached(&key) {
@@ -935,6 +957,7 @@ impl Catalog {
     // --------------------------------------------------------------- details
 
     pub async fn artist(&self, provider: ProviderId, id: &str) -> AppResult<Cached<ArtistDetail>> {
+        self.require_enabled(provider)?;
         let key = format!("artist:{}", entity_key(provider, id));
         // Always fetch fresh: artist pages change (new releases) and a cached empty
         // result from before a provider fix would otherwise be served for DETAIL_TTL.
@@ -996,6 +1019,7 @@ impl Catalog {
     }
 
     pub async fn album(&self, provider: ProviderId, id: &str) -> AppResult<Cached<AlbumDetail>> {
+        self.require_enabled(provider)?;
         let key = format!("v{CACHE_VERSION}:album:{}", entity_key(provider, id));
         artwork_log::log_artwork_verbose(
             "catalog_album_service",
@@ -1072,6 +1096,7 @@ impl Catalog {
     /// Resolved stream URLs are cached for 5 minutes so repeated plays of the same track
     /// don't repeat the provider network round-trip.
     pub async fn playback(&self, provider: ProviderId, id: &str) -> AppResult<ResolvedPlayback> {
+        let (p, s) = self.ready_provider(provider)?;
         let cache_key = (provider, id.to_string());
 
         // Check cache first
@@ -1084,7 +1109,6 @@ impl Catalog {
             }
         }
 
-        let (p, s) = self.ready_provider(provider)?;
         if !p.meta().capabilities.stream {
             return Err(AppError::Provider(format!(
                 "{} only provides metadata, not audio",
@@ -1135,18 +1159,20 @@ impl Catalog {
 
     /// Saves a key-value setting to the provider_settings table.
     pub fn set_provider_setting(&self, key: &str, value: &str) -> AppResult<()> {
+        if key != "queue.autoplay" || !matches!(value, "0" | "1") {
+            return Err(AppError::Provider("Unsupported preference or invalid value.".into()));
+        }
         config::write_flag(&self.db, key, Some(value))
     }
 
     /// Reads a key-value setting from the provider_settings table.
     pub fn get_provider_setting(&self, key: &str) -> AppResult<Option<String>> {
-        use std::collections::HashMap;
-        let flags: HashMap<String, String> = self.db.with(|c| {
-            let mut stmt = c.prepare("SELECT key, value FROM provider_settings")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            Ok(rows.filter_map(Result::ok).collect())
-        })?;
-        Ok(flags.get(key).cloned())
+        use rusqlite::OptionalExtension;
+        if key != "queue.autoplay" {
+            return Err(AppError::Provider("Unsupported preference.".into()));
+        }
+        self.db.with(|conn| Ok(conn.query_row(
+            "SELECT value FROM provider_settings WHERE key = ?1", [key], |row| row.get(0),
+        ).optional()?))
     }
 }

@@ -16,22 +16,7 @@ export interface GoogleAuthStatus {
 }
 
 export interface GoogleAuthConnectResponse {
-  authUrl: string;
-  codeVerifier: string;
-}
-
-export interface GoogleAuthCallbackRequest {
-  code: string;
-  codeVerifier: string;
-}
-
-export interface GoogleAuthCallbackResponse {
-  connected: boolean;
-  googleId: string | null;
-  email: string | null;
-  name: string | null;
-  picture: string | null;
-  expiresAt: number | null;
+  attemptId: string;
 }
 
 /** Supabase Auth session status, matching the Rust `SessionStatus` enum. */
@@ -41,7 +26,8 @@ export type SessionStatus =
   | "authenticated_online"
   | "stored_session_offline"
   | "session_invalid"
-  | "refresh_required";
+  | "refresh_required"
+  | "restore_failed";
 
 /** Supabase Auth responses, matching the Rust backend command return types. */
 export interface SupabaseAuthResult {
@@ -49,14 +35,28 @@ export interface SupabaseAuthResult {
   user_id: string;
   email: string;
   name: string | null;
+  profile?: SupabaseStatusResponse | null;
 }
+
+export type AccountProvider = "discord" | "email";
 
 export interface SupabaseStatusResponse {
   session_status: SessionStatus;
   user_id: string | null;
   email: string | null;
   name: string | null;
+  username?: string | null;
+  avatar_url?: string | null;
+  provider?: AccountProvider | null;
+  created_at?: string | null;
   expires_at: number | null;
+}
+
+export interface AuthCallbackProgress {
+  pending_until: number | null;
+  error: string | null;
+  session: SupabaseStatusResponse | null;
+  email_confirmation?: { error: string | null; session: SupabaseStatusResponse | null } | null;
 }
 
 /** Whether a session status means the user has an active, validated session. */

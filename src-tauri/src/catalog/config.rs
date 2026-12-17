@@ -157,6 +157,9 @@ impl Settings {
 /// Where saved credentials live. The real one is the OS credential store.
 pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Option<String>;
+    fn read(&self, key: &str) -> AppResult<Option<String>> {
+        Ok(self.get(key))
+    }
     fn set(&self, key: &str, value: &str) -> AppResult<()>;
     fn delete(&self, key: &str) -> AppResult<()>;
 }
@@ -175,7 +178,16 @@ impl KeyringStore {
 
 impl SecretStore for KeyringStore {
     fn get(&self, key: &str) -> Option<String> {
-        Self::entry(key).ok()?.get_password().ok()
+        self.read(key).ok().flatten()
+    }
+    fn read(&self, key: &str) -> AppResult<Option<String>> {
+        match Self::entry(key)?.get_password() {
+            Ok(value) => Ok(Some(value)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(error) => Err(AppError::Provider(format!(
+                "Could not read the system keyring: {error}. Unlock it and retry."
+            ))),
+        }
     }
     fn set(&self, key: &str, value: &str) -> AppResult<()> {
         Self::entry(key)?
@@ -216,13 +228,12 @@ impl SecretStore for MemoryStore {
     }
 }
 
-const SECRET_KEYS: [&str; 6] = [
-    KEY_SOUNDCLOUD_CLIENT_ID,
-    KEY_SOUNDCLOUD_CLIENT_SECRET,
-    "google.client_id",
-    "supabase.access_token",
-    "supabase.refresh_token",
-    "supabase.access_token_expires_at",
+const SECRET_KEYS: &[&str] = &[
+    KEY_SOUNDCLOUD_CLIENT_ID, KEY_SOUNDCLOUD_CLIENT_SECRET,
+    "google.client_id", "google.client_secret", "google.access_token", "google.refresh_token",
+    "google.access_token_expires_at", "google.id", "google.email", "google.name", "google.picture",
+    "supabase.access_token", "supabase.refresh_token", "supabase.access_token_expires_at",
+    "supabase.discord_pending", "supabase.email_pending", "supabase.session_project",
 ];
 
 /// The result of the last connection check of a provider.
@@ -297,6 +308,10 @@ impl ProviderConfig {
         self.store.get(key)
     }
 
+    pub fn read_credential(&self, key: &str) -> AppResult<Option<String>> {
+        self.store.read(key)
+    }
+
     /// Read a non-secret configuration value from the provider_settings table.
     ///
     /// Used for public configuration such as Supabase URL and anon key.
@@ -351,16 +366,24 @@ impl ProviderConfig {
             Some(v) => {
                 // Supabase JWTs (access and refresh tokens) can be arbitrarily long.
                 // Enforce only non-empty, non-whitespace, non-control constraints.
-                if key == "supabase.access_token" || key == "supabase.refresh_token" {
+                if key.ends_with(".access_token") || key.ends_with(".refresh_token") {
                     if v.chars().any(|c| c.is_whitespace() || c.is_control()) {
                         return Err(AppError::Provider(
                             "That doesn't look like a valid credential".into(),
                         ));
                     }
-                } else if key == "supabase.access_token_expires_at" {
+                } else if key.ends_with(".access_token_expires_at") {
                     // Expiry must be a valid i64 Unix timestamp.
                     v.parse::<i64>()
                         .map_err(|_| AppError::Provider("Invalid token expiry".into()))?;
+                } else if matches!(key, "supabase.discord_pending" | "supabase.email_pending" | "supabase.session_project") {
+                    if v.len() > 4096 || v.chars().any(char::is_control) {
+                        return Err(AppError::Provider("Invalid Supabase credential.".into()));
+                    }
+                } else if matches!(key, "google.id" | "google.email" | "google.name" | "google.picture") {
+                    if v.len() > 4096 || v.chars().any(char::is_control) {
+                        return Err(AppError::Provider("Invalid Google profile field.".into()));
+                    }
                 } else {
                     // All other credentials keep the existing length check.
                     if v.len() < 4
@@ -376,7 +399,10 @@ impl ProviderConfig {
             }
             None => self.store.delete(key)?,
         }
-        self.reload();
+        // Supabase reads the keyring directly and never uses the catalog settings snapshot.
+        if !key.starts_with("supabase.") {
+            self.reload();
+        }
         Ok(())
     }
 

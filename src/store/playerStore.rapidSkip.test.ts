@@ -32,8 +32,8 @@ it("keeps the final Skip selected when older MPV replies and terminal events arr
   let eventCallback: (event: { event: string; id: number; payload: unknown }) => void = () => {
     throw new Error("MPV listener not attached");
   };
-  vi.mocked(listen).mockImplementation(async (_event, handler) => {
-    eventCallback = handler;
+  vi.mocked(listen).mockImplementation(async (event, handler) => {
+    if (event === "player://event") eventCallback = handler;
     return () => {};
   });
   const emit = (index: number, payload: Record<string, unknown>, generation = index + 1) => {

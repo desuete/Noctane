@@ -1,113 +1,58 @@
-import { useState, useEffect, useRef } from "react";
-import { cn } from "@/utils/cn";
+import { useEffect, useMemo, useRef } from "react";
+import { Mic2 } from "lucide-react";
+import { isTauri } from "@tauri-apps/api/core";
+import { TransportButtons } from "@/components/player/TransportControls";
+import { useLibraryQuery } from "@/hooks/useLibraryQuery";
+import { libraryApi } from "@/services/libraryApi";
+import { currentTrack, usePlayerStore, useProgressStore } from "@/store/playerStore";
+import { Artwork } from "./Artwork";
 
-interface LyricsLine {
-  time: number;
-  text: string;
+export function parseLyrics(text: string) {
+  const offset = Number(text.match(/\[offset:([+-]?\d+)\]/i)?.[1] ?? 0);
+  return text.split(/\r?\n/).flatMap((line) => {
+    const stamps = /\[(\d{1,3}):([0-5]\d(?:\.\d{1,3})?)\]/g;
+    const words = line.replace(stamps, "").trim();
+    if (!words) return [];
+    return Array.from(line.matchAll(stamps), ([, minutes, seconds]) => ({
+      time: Math.max(0, Math.round((Number(minutes) * 60 + Number(seconds)) * 1000) - offset),
+      words,
+    }));
+  }).sort((a, b) => a.time - b.time);
 }
 
-interface LyricsPanelProps {
-  trackId: string | null;
-  currentTime: number;
-  duration: number;
+export function LyricsPanel() {
+  const track = usePlayerStore(currentTrack);
+  const local = track?.source.kind === "local";
+  return <div className="lyrics-panel">
+    {track && <div className="lyrics-title">
+      <Artwork src={track.artworkSrc} kind="track" className="size-12" />
+      <div className="min-w-0"><h2 className="truncate">{track.title}</h2><p className="truncate">{track.artistName}</p></div>
+    </div>}
+    {local && isTauri() ? <LocalLyrics key={track.id} id={Number(track.id.slice(6))} /> :
+      <div className="lyrics-empty"><Mic2 size={26} /><p>{track ? "No lyrics available" : "Play a song to see its lyrics."}</p></div>}
+    <div className="queue-transport"><TransportButtons disabled={!track} /></div>
+  </div>;
 }
 
-const LYRICS_DB: Record<string, LyricsLine[]> = {
-  // Mock lyrics for demo - in production this would come from a lyrics provider
-  "0-0": [
-    { time: 0, text: "Midnight drive through the city lights" },
-    { time: 5, text: "Neon signs reflect in puddles of rain" },
-    { time: 10, text: "Radio static hums a lullaby" },
-    { time: 15, text: "And I'm driving nowhere fast" },
-    { time: 20, text: "But I don't mind the cold" },
-    { time: 25, text: "The engine hums a steady beat" },
-    { time: 30, text: "Dashboard lights paint the dashboard" },
-    { time: 35, text: "In colors of fading streetlights" },
-  ],
-  "1-0": [
-    { time: 0, text: "Echoes in blue beneath the surface" },
-    { time: 5, text: "Ripples of memory fade to gray" },
-    { time: 10, text: "I hear your voice in every shadow" },
-    { time: 15, text: "But you're not here to say goodbye" },
-    { time: 20, text: "The moon watches silent and cold" },
-    { time: 25, text: "While stars fall like forgotten dreams" },
-    { time: 30, text: "And I trace constellations alone" },
-    { time: 35, text: "In the empty space you left behind" },
-  ],
-  "2-0": [
-    { time: 0, text: "Focus flow, breath in breath out" },
-    { time: 5, text: "Keyboard clicks like steady rain" },
-    { time: 10, text: "The world outside fades to gray" },
-    { time: 15, text: "Just me and the code and the coffee" },
-    { time: 20, text: "Lines of light in the darkness" },
-    { time: 25, text: "Building something from nothing" },
-    { time: 30, text: "One keystroke at a time" },
-    { time: 35, text: "The music keeps me company" },
-  ],
-  "3-0": [
-    { time: 0, text: "Summer nights and bonfire smoke" },
-    { time: 5, text: "Guitar strings and whiskey voices" },
-    { time: 10, text: "We danced in the dirt under stars" },
-    { time: 15, text: "And promised forever in July" },
-    { time: 20, text: "But summers end and winters come" },
-    { time: 25, text: "And I'm left with memories only" },
-    { time: 30, text: "Of firelight on your face" },
-    { time: 35, text: "And laughter in the cool night air" },
-  ],
-};
-
-export function LyricsPanel({ trackId, currentTime, duration }: { trackId: string | null; currentTime: number; duration: number }) {
-  const lyricsRef = useRef<HTMLDivElement>(null);
-  const [activeLine, setActiveLine] = useState<number | null>(null);
-
-  const lyrics = trackId ? LYRICS_DB[trackId] : null;
-
+function LocalLyrics({ id }: { id: number }) {
+  const { data, error, loading } = useLibraryQuery(() => libraryApi.getTrackLyrics(id), [id]);
+  const lines = useMemo(() => parseLyrics(data ?? ""), [data]);
+  const current = useProgressStore((s) => {
+    const next = lines.findIndex((line) => line.time > s.positionMs);
+    return (next < 0 ? lines.length : next) - 1;
+  });
+  const active = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (!lyrics) return;
-
-    const currentIndex = lyrics.findIndex((line, index) => {
-      const nextLine = lyrics[index + 1];
-      return line.time <= currentTime && (!nextLine || nextLine.time > currentTime);
-    });
-
-    if (currentIndex >= 0 && currentIndex !== activeLine) {
-      setActiveLine(currentIndex);
-
-      // Scroll the active line into view
-      const el = lyricsRef.current;
-      if (el) {
-        const activeEl = el.querySelector(`[data-line="${currentIndex}"]`);
-        if (activeEl) {
-          activeEl.scrollIntoView({ behavior: "smooth", block: "center" });
-        }
-      }
-    }
-  }, [currentTime, lyrics]);
-
-  if (!lyrics || lyrics.length === 0) {
-    return (
-      <div className="flex h-full items-center justify-center text-fg-faint text-sm italic">
-        No lyrics available
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex h-full flex-col items-center justify-center p-4 overflow-y-auto">
-      {lyrics.map((line, index) => (
-        <div
-          key={index}
-          data-line={index}
-          className={cn(
-            "text-center text-sm font-medium transition-all duration-300",
-            activeLine === index
-              ? "text-fg text-2xl font-bold shadow-[0_0_20px_rgba(123,92,255,0.4)]"
-              : "text-fg-faint text-sm",
-          )}
-        >
-          {line.text}
-        </div>
-      ))}
-    </div>
-  );
+    active.current?.scrollIntoView({ block: "center" });
+  }, [current]);
+  if (loading) return <p className="lyrics-empty" role="status">Reading lyrics…</p>;
+  if (error) return <p className="lyrics-empty" role="alert">Couldn’t read this song’s lyrics.</p>;
+  if (!lines.length) return <div className="lyrics-empty">
+    <Mic2 size={26} /><h3>No synced lyrics available</h3>
+    <p>Place a timed .lrc file with the same name beside the song, then reopen Lyrics.</p>
+  </div>;
+  return <div className="lyrics-lines">
+    {lines.map(({ time, words }, i) => <button key={i} type="button" ref={i === current ? active : undefined}
+      aria-current={i === current || undefined} onClick={() => usePlayerStore.getState().seek(time)}>{words}</button>)}
+  </div>;
 }

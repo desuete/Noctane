@@ -1,3 +1,4 @@
+import { toast } from "@/services/toast";
 import { create } from "zustand";
 import { catalogApi } from "@/services/catalogApi";
 import { errorMessage } from "@/services/libraryApi";
@@ -674,6 +675,7 @@ interface PlayerState {
   cycleRepeat: () => void;
   toggleShuffle: () => void;
   setAutoplay: (enabled: boolean) => void;
+  restoreAutoplay: () => Promise<void>;
   addTracks: (tracks: PlayerTrack[], position?: number) => void;
   removeTrack: (index: number) => void;
   moveTrack: (fromIndex: number, toIndex: number) => void;
@@ -708,6 +710,10 @@ let skipTimer: ReturnType<typeof setTimeout> | undefined;
 /** The last track ended and nothing followed it, so play must start it again. */
 let finished = false;
 /** Autoplay refill in progress - prevents duplicate refill requests. */
+let autoplayVersion = 0;
+let savedAutoplay = true;
+let autoplayWrites = Promise.resolve();
+let volumeVersion = 0;
 let refilling = false;
 
 /** The provider play being measured, for providers that require every play reported. */
@@ -729,7 +735,88 @@ function finishReport(endReason: "naturalEnd" | "userSkipped" | "other") {
     .catch((e) => console.warn("Could not report the play to MassiveMusic:", errorMessage(e)));
 }
 
+let invalidateChangedTransition: (state: PlayerState) => void;
+
 export const usePlayerStore = create<PlayerState>((set, get) => {
+  type PendingTransition = {
+    from: PlayerTrack;
+    to: PlayerTrack;
+    index: number;
+    token: number;
+    revision: number;
+    upcomingDurationMs: number | null;
+    starting: boolean;
+  };
+  let transition: PendingTransition | null = null;
+
+  function upcomingIndex({ index, queue, repeat }: PlayerState): number {
+    if (index < 0 || !queue.length || repeat === "one") return -1;
+    return index + 1 < queue.length ? index + 1 : repeat === "all" ? 0 : -1;
+  }
+
+  function cancelTransition() {
+    if (!transition) return;
+    transition = null;
+    engine?.crossfade?.cancel();
+  }
+
+  function validTransition(candidate: PendingTransition, state: PlayerState) {
+    return candidate.token === loadToken && candidate.revision === engine?.crossfade?.revision()
+      && state.queue[state.index] === candidate.from
+      && upcomingIndex(state) === candidate.index && state.queue[candidate.index] === candidate.to;
+  }
+
+  invalidateChangedTransition = (state) => {
+    if (transition && !validTransition(transition, state)) cancelTransition();
+  };
+
+  function considerTransition(positionMs: number, durationMs: number) {
+    const fade = engine?.crossfade;
+    const seconds = fade?.seconds();
+    if (!fade || !seconds || durationMs <= 0) return;
+    const state = get();
+    if (state.status !== "playing") return;
+    const remaining = durationMs - positionMs;
+    if (transition && !validTransition(transition, state)) cancelTransition();
+    if (!transition) {
+      if (remaining > seconds * 1000 + 8000 || remaining < 150) return;
+      const index = upcomingIndex(state);
+      if (index === state.index || index < 0) return;
+      const from = state.queue[state.index];
+      const to = state.queue[index];
+      const supportsCrossfade = (track: PlayerTrack) =>
+        track.source.kind === "local" || track.source.provider !== "massive";
+      if (!from || !to || !supportsCrossfade(from) || !supportsCrossfade(to)) return;
+      const candidate: PendingTransition = { from, to, index, token: loadToken, revision: fade.revision(), upcomingDurationMs: null, starting: false };
+      transition = candidate;
+      void fade.prepare(to).then((durationMs) => {
+        if (transition !== candidate) return;
+        candidate.upcomingDurationMs = durationMs;
+        const progress = useProgressStore.getState();
+        considerTransition(progress.positionMs, progress.durationMs);
+      });
+      return;
+    }
+    const candidate = transition;
+    if (candidate.upcomingDurationMs === null || candidate.starting || remaining < 75) return;
+    if (remaining > Math.min(seconds * 1000, candidate.upcomingDurationMs / 2)) return;
+    candidate.starting = true;
+    void fade.start(() => {
+      if (transition !== candidate || !validTransition(candidate, get())) return false;
+      transition = null;
+      loadToken++;
+      clearTimeout(skipTimer);
+      finished = false;
+      finishReport("naturalEnd");
+      const { queue, autoplay } = get();
+      set({ index: candidate.index });
+      useProgressStore.setState({ positionMs: 0, durationMs: candidate.to.durationMs });
+      prefetchUpcomingYtmTracks(queue, candidate.index);
+      if (autoplay && queue.length - candidate.index - 1 <= AUTOREFILL_THRESHOLD) void get().ensureQueueHasTracks();
+      return true;
+    }).finally(() => { candidate.starting = false; });
+  }
+
   /** Picks mpv when the backend has it, otherwise the browser fallback, and wires its events. */
   function ensureEngine(): Promise<AudioEngine> {
     enginePromise ??= (async () => {
@@ -738,6 +825,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         onProgress: (positionMs, durationMs) => {
           const track = get().queue[get().index];
           useProgressStore.setState({ positionMs, durationMs: durationMs > 0 ? durationMs : (track?.durationMs ?? 0) });
+          considerTransition(positionMs, durationMs);
         },
         onStatus: (status) => {
           const current = get().status;
@@ -751,6 +839,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           }
         },
         onEnded: handleEnded,
+        onQualityChanged: () => {
+          lastQueuePrefetchKey = "";
+          recentYtDlpPrefetch.clear();
+          const { queue, index } = get();
+          prefetchUpcomingYtmTracks(queue, index);
+        },
         onError: (message) => {
           const track = get().queue[get().index];
           if (track) fail(track, message);
@@ -769,6 +863,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     const track = get().queue[get().index];
     if (!track) return;
     const token = ++loadToken;
+    cancelTransition();
     clearTimeout(skipTimer);
     // The previous play ends here (before its position is reset below).
     finishReport("userSkipped");
@@ -832,6 +927,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
   }
 
   function handleEnded() {
+    cancelTransition();
     finishReport("naturalEnd");
     if (get().repeat === "one") {
       void startCurrent();
@@ -922,6 +1018,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     },
 
     next: () => {
+      cancelTransition();
       // Invalidate any pending refill retry since the track is changing.
       cancelRefillRetry();
       if (!advance()) {
@@ -948,6 +1045,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     },
 
     previous: () => {
+      cancelTransition();
       // Invalidate any pending refill retry since the track is changing.
       cancelRefillRetry();
       const { index, queue } = get();
@@ -966,15 +1064,27 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     },
 
     seek: (ms) => {
+      cancelTransition();
       void engine?.seek(ms).catch(() => {});
       useProgressStore.setState({ positionMs: Math.max(0, ms) });
     },
 
     setVolume: (volume) => {
-      storeVolume(volume);
-      void engine?.setVolume(volume).catch(() => {});
-      void engine?.setMuted(false).catch(() => {});
+      if (!Number.isFinite(volume) || volume < 0 || volume > 1) return;
+      const version = ++volumeVersion;
+      try {
+        storeVolume(volume);
+      } catch {
+        toast("Could not save your output volume.", "error");
+      }
       set({ volume, muted: false });
+      if (engine) {
+        void engine.setVolume(volume).then(() => {
+          if (version === volumeVersion) return engine?.setMuted(false);
+        }).catch((error) => {
+          if (version === volumeVersion) toast(`Could not apply output volume: ${String(error)}`, "error");
+        });
+      }
     },
 
     toggleMute: () => {
@@ -990,22 +1100,41 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       const current = queue[index];
       if (!shuffle) {
         const rest = shuffled(queue.filter((_, i) => i !== index));
-        set({ shuffle: true, queue: current ? [current, ...rest] : queue, index: current ? 0 : index });
+        set({ shuffle: true, original: queue, queue: current ? [current, ...rest] : queue, index: current ? 0 : index });
       } else {
-        const at = current ? original.findIndex((t) => t.id === current.id) : -1;
+        const at = current ? original.indexOf(current) : -1;
         set({ shuffle: false, queue: original, index: at >= 0 ? at : index });
       }
     },
 
-    setAutoplay: (enabled) => {
-      // Invalidate any pending refill retry when autoplay is disabled.
-      if (!enabled) {
-        cancelRefillRetry();
+    restoreAutoplay: async () => {
+      const version = autoplayVersion;
+      if (version !== 0) return;
+      try {
+        const value = await catalogApi.getProviderSetting("queue.autoplay");
+        if (autoplayVersion !== version || value == null) return;
+        if (value !== "0" && value !== "1") throw new Error("Invalid saved autoplay value");
+        savedAutoplay = value === "1";
+        if (!savedAutoplay) cancelRefillRetry();
+        set({ autoplay: savedAutoplay });
+      } catch (error) {
+        toast(`Could not restore autoplay: ${String(error)}`, "error");
       }
+    },
+
+    setAutoplay: (enabled) => {
+      if (!enabled) cancelRefillRetry();
       set({ autoplay: enabled });
-      void catalogApi
-        .setProviderSetting("queue.autoplay", enabled ? "1" : "0")
-        .catch(() => {});
+      const version = ++autoplayVersion;
+      autoplayWrites = autoplayWrites.then(async () => {
+        await catalogApi.setProviderSetting("queue.autoplay", enabled ? "1" : "0");
+        savedAutoplay = enabled;
+      }).catch((error) => {
+        if (version !== autoplayVersion) return;
+        if (!savedAutoplay) cancelRefillRetry();
+        set({ autoplay: savedAutoplay });
+        toast(`Could not save autoplay: ${String(error)}`, "error");
+      });
     },
 
     /** Add tracks to the queue. If position is given, insert there; otherwise append. */
@@ -1026,7 +1155,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         const newQueue = [...state.queue];
         newQueue.splice(insertAt, 0, ...accepted);
         const newIndex = insertAt <= state.index ? state.index + accepted.length : state.index;
-        return { queue: newQueue, index: newIndex };
+        const original = state.shuffle ? [...state.original] : newQueue;
+        if (state.shuffle) {
+          const anchor = state.original.indexOf(state.queue[insertAt - 1]);
+          original.splice(position === undefined ? original.length : anchor + 1, 0, ...accepted);
+        }
+        return { queue: newQueue, original, index: newIndex };
       });
       const s = get();
       prefetchUpcomingYtmTracks(s.queue, s.index);
@@ -1045,7 +1179,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         let newIndex = state.index;
         if (index < state.index) newIndex = state.index - 1;
         else if (index === state.index) newIndex = Math.min(newIndex, newQueue.length - 1);
-        return { queue: newQueue, index: newIndex };
+        const originalIndex = state.original.indexOf(state.queue[index]);
+        const original = state.shuffle ? state.original.filter((_, i) => i !== originalIndex) : newQueue;
+        return { queue: newQueue, original, index: newIndex };
       });
       // Invalidate any pending refill retry if the removal affects current/upcoming tracks.
       if (affectsCurrentOrUpcoming) {
@@ -1064,6 +1200,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         }
       }
       const s = get();
+      if (index === state.index) {
+        if (s.queue[s.index] && (state.status === "playing" || state.status === "loading")) {
+          void startCurrent();
+        } else {
+          loadToken++;
+          clearTimeout(skipTimer);
+          finishReport("userSkipped");
+          finished = false;
+          void engine?.stop().catch((error) => console.warn("Could not stop the removed track:", errorMessage(error)));
+          set({ status: "idle", error: null });
+          useProgressStore.setState({ positionMs: 0, durationMs: s.queue[s.index]?.durationMs ?? 0 });
+        }
+      }
       prefetchUpcomingYtmTracks(s.queue, s.index);
     },
 
@@ -1095,7 +1244,19 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     clearUpcoming: () => {
       const state = get();
       const removedTracks = state.queue.slice(state.index + 1);
-      set((state) => ({ queue: state.queue.slice(0, state.index + 1) }));
+      set((state) => {
+        const queue = state.queue.slice(0, state.index + 1);
+        if (!state.shuffle) return { queue, original: queue };
+        const counts = new Map<PlayerTrack, number>();
+        for (const track of queue) counts.set(track, (counts.get(track) ?? 0) + 1);
+        const original = state.original.filter((track) => {
+          const count = counts.get(track) ?? 0;
+          if (!count) return false;
+          counts.set(track, count - 1);
+          return true;
+        });
+        return { queue, original };
+      });
       // Invalidate any pending refill retry since upcoming tracks are cleared.
       cancelRefillRetry();
       // Clean up pending scheduler items for removed upcoming tracks.
@@ -1181,7 +1342,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         if (playerTracks.length > 0) {
           const { queue } = get();
           const newTotal = queue.length + playerTracks.length;
-          set((s) => ({ queue: [...s.queue, ...playerTracks] }));
+          set((s) => ({ queue: [...s.queue, ...playerTracks], original: [...s.original, ...playerTracks] }));
           const s = get();
           prefetchUpcomingYtmTracks(s.queue, s.index);
           perfLogEvent(crypto.randomUUID(),
@@ -1261,6 +1422,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     }
     },
   };
+});
+
+usePlayerStore.subscribe((state, previous) => {
+  if (state.queue !== previous.queue || state.index !== previous.index || state.repeat !== previous.repeat) {
+    invalidateChangedTransition(state);
+  }
 });
 
 export const currentTrack = (s: PlayerState): PlayerTrack | null => s.queue[s.index] ?? null;

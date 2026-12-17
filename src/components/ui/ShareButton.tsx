@@ -25,6 +25,7 @@ export function ShareButton({ kind, id, title, sub, artworkUrl, className }: Sha
           "flex h-8 w-8 items-center justify-center rounded-full bg-white/10 text-fg-dim hover:bg-white/15 hover:text-fg transition-colors",
           className,
         )}
+        title="Share"
         aria-label="Share"
       >
         <Share2 className="h-4 w-4" />

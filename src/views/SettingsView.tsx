@@ -1,14 +1,23 @@
-﻿import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, CircleAlert, Database, Disc3, Download, FolderOpen, KeyRound, Loader2, LogIn, LogOut, Music, PlugZap, RefreshCw, RotateCcw, Save, Search, Settings, Trash2, User, Zap } from "lucide-react";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { useCallback, useEffect, useState } from "react";
+import { downloadDir } from "@tauri-apps/api/path";
+import { open } from "@tauri-apps/plugin-dialog";
+import { useSearchHistory } from "@/store/searchHistory";
+import { ImportMusicButton } from "./LibraryGate";
+import { Bell, Copy, ExternalLink, Info, Keyboard, LibraryBig, Palette, Shield, SlidersHorizontal, Headphones, Check, CircleAlert, Database, Disc3, Download, FolderOpen, KeyRound, Loader2, LogIn, LogOut, Music, PlugZap, RefreshCw, RotateCcw, Save, Search, Settings, User, Zap } from "lucide-react";
+import { AccountIdentity } from "@/components/ui/AccountIdentity";
 import { Button } from "@/components/ui/Button";
-import { GlassPanel } from "@/components/ui/GlassPanel";
+import { NoctaneMark } from "@/components/ui/NoctaneMark";
+import { SettingRange } from "@/components/settings/SettingRange";
+import { version } from "../../package.json";
+import "@/components/settings/settings.css";
 import { cn } from "@/utils/cn";
 import { catalogApi } from "@/services/catalogApi";
 import { authApi } from "@/services/authApi";
 import { cacheApi, type CacheStatus, type ClearCacheResult, type EnforceCacheLimitResult } from "@/services/cacheApi";
 import { discordApi } from "@/services/discordApi";
-import { artworkLogOpen, perfLogExport } from "@/services/perfApi";
-import { setDiscordSettings, syncDiscordPresence, refreshConnectionStatus } from "@/services/discordPresence";
+import { artworkLogOpen, perfLogExport, perfLogOpenFolder } from "@/services/perfApi";
+import { clearDiscordActivity, discordText, setDiscordSettings, syncDiscordPresence, refreshConnectionStatus } from "@/services/discordPresence";
 import { errorMessage, libraryApi, onScanProgress, pickMusicFolders } from "@/services/libraryApi";
 import { currentTrack, usePlayerStore, useProgressStore } from "@/store/playerStore";
 import { useCatalogStore } from "@/store/catalogStore";
@@ -20,12 +29,18 @@ import type { ProviderInfo, ProviderState } from "@/types/catalog";
 import { DEFAULT_DISCORD_SETTINGS, type DiscordSettings } from "@/types/catalog";
 import { ArtworkCacheSection } from "@/components/settings/ArtworkCacheSection";
 import { BackgroundStudio } from "@/components/settings/BackgroundStudio";
+import { useNativePreference } from "@/components/settings/useNativePreference";
+import { settingsApi, type AudioPreferences, type WindowPreferences } from "@/services/settingsApi";
+import { useListeningHistoryStore } from "@/store/listeningHistoryStore";
+import { formatDuration } from "@/utils/format";
+import { BYTES_PER_GB, CacheControls, formatBytes, limitInputFromStatus } from "@/components/settings/CacheControls";
+import { supabaseApi } from "@/services/supabaseApi";
 
 const STATE_LABELS: Record<ProviderState, string> = {
   connected: "Connected",
   availableWithoutAccount: "Available, no account needed",
   requiresApiKey: "Requires API key",
-  requiresCommercialAccess: "Requires commercial access or approval",
+  requiresCommercialAccess: "Approval required",
   disabled: "Disabled",
   unverified: "Not verified",
   temporarilyUnavailable: "Temporarily unavailable",
@@ -33,29 +48,27 @@ const STATE_LABELS: Record<ProviderState, string> = {
 
 const GOOD: ProviderState[] = ["connected", "availableWithoutAccount"];
 
-function capabilityList(p: ProviderInfo): string[] {
-  const c = p.capabilities;
-  return [
-    c.stream ? "full-length playback" : "metadata only",
-    c.searchTracks && "track search",
-    c.searchArtists && "artist search",
-    c.searchAlbums && "album search",
-    c.artistDetail && "artist pages",
-    c.albumDetail && "album pages",
-    c.pagination && "paging",
-  ].filter((x): x is string => Boolean(x));
+function providerDescription(provider: ProviderInfo) {
+  if (provider.enabled && provider.state === "disabled") return "Finish setting up this connection to use it.";
+  if (provider.id === "youtubemusic") return "Search for music, browse releases and play available songs without signing in.";
+  if (provider.id === "soundcloud") return "Connect your SoundCloud account with approved access to stream full tracks.";
+  if (provider.statusMessage?.includes("NOCTANE_MASSIVEMUSIC_USER_ID")) {
+    return "Search is available. Playback requires a user ID for listening reports.";
+  }
+  return "Access the MassiveMusic catalog through a commercial agreement.";
 }
 
 function when(seconds: number | null): string {
   return seconds ? new Date(seconds * 1000).toLocaleString() : "never";
 }
 
-function Switch({ checked, onChange, label }: { checked: boolean; onChange: (on: boolean) => void; label: string }) {
+function Switch({ checked, onChange, label, disabled }: { checked: boolean; onChange: (on: boolean) => void; label: string; disabled?: boolean }) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      disabled={disabled}
       aria-label={label}
       title={label}
       onClick={() => onChange(!checked)}
@@ -85,16 +98,16 @@ function Credentials({ provider, run, busy }: { provider: ProviderInfo; run: (jo
     >
       <div className="flex flex-wrap gap-2">
         {provider.credentials.map((c) => (
-          <label key={c.key} className="flex flex-col gap-1 text-xs text-fg-faint">
+          <label key={c.key} className="flex min-w-0 flex-col gap-1 text-xs text-fg-faint">
             {c.label}
             <input
-              type={c.secret ? "password" : "text"}
+              name={c.key} type={c.secret ? "password" : "text"}
               value={values[c.key] ?? ""}
               onChange={(e) => setValues((v) => ({ ...v, [c.key]: e.target.value }))}
               placeholder={c.configured ? "Set (enter a new one to replace)" : "Not set"}
               autoComplete="off"
               spellCheck={false}
-              className="h-9 w-64 rounded-md bg-surface px-3 text-sm text-fg placeholder:text-fg-faint focus:outline-none focus:ring-1 focus:ring-accent"
+              className="w-64"
             />
           </label>
         ))}
@@ -110,7 +123,7 @@ function Credentials({ provider, run, busy }: { provider: ProviderInfo; run: (jo
               <PlugZap className="h-4 w-4" />
               Test connection
             </Button>
-            <Button variant="ghost" disabled={busy} onClick={() => run(() => catalogApi.clearCredentials(provider.id), "Credentials removed.")}>
+            <Button variant="ghost" className="settings-danger" disabled={busy} onClick={() => run(() => catalogApi.clearCredentials(provider.id), "Credentials removed.")}>
               Remove credentials
             </Button>
           </>
@@ -127,6 +140,7 @@ function ProviderCard({ provider, onChanged }: { provider: ProviderInfo; onChang
   const Icon = good ? Check : CircleAlert;
 
   const run = (job: () => Promise<void>, ok?: string) => {
+    if (busy) return;
     setBusy(true);
     setMessage(null);
     job()
@@ -140,30 +154,36 @@ function ProviderCard({ provider, onChanged }: { provider: ProviderInfo; onChang
   };
 
   return (
-    <li className={cn("rounded-lg bg-elevated p-4", !provider.enabled && "opacity-80")}>
-      <div className="flex items-center gap-3">
-        <span className="font-medium">{provider.name}</span>
-        <span className={cn("inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px]", good ? "bg-accent/15 text-accent" : "bg-white/10 text-fg-dim")}>
-          <Icon className="h-3 w-3" />
+    <li className="settings-card">
+      <div className="settings-heading">
+        <Music aria-hidden="true" />
+        <h3>{provider.name}</h3>
+        <span className="settings-badge" data-active={good}>
+          <Icon size={14} aria-hidden="true" />
           {STATE_LABELS[provider.state]}
         </span>
         <span className="ml-auto flex items-center gap-2 text-xs text-fg-faint">
           {provider.enabled ? "On" : "Off"}
           <Switch
             checked={provider.enabled}
+            disabled={busy}
             label={`${provider.enabled ? "Turn off" : "Turn on"} ${provider.name}`}
-            onChange={(on) => run(() => catalogApi.setEnabled(provider.id, on))}
+            onChange={(on) => run(async () => {
+              await catalogApi.setEnabled(provider.id, on);
+              if (!on && provider.id === "youtubemusic") useCatalogStore.setState({ home: null });
+            })}
           />
         </span>
       </div>
-      <p className="mt-2 text-sm text-fg-dim">{provider.statusMessage}</p>
-      <p className="mt-1 text-xs text-fg-faint">Provides: {capabilityList(provider).join(" · ")}</p>
-      <p className="mt-1 text-xs text-fg-faint">
-        Last successful check: {when(provider.lastCheckedAt)}
-        {provider.lastCheckError && <span className="text-danger"> · Last attempt failed: {provider.lastCheckError}</span>}
-      </p>
-      {provider.configHint && <p className="mt-1 text-xs text-fg-faint">{provider.configHint}</p>}
+      <p className="mt-2 text-sm text-fg-dim">{providerDescription(provider)}</p>
+      {provider.lastCheckError && <p role="alert" className="mt-2 text-sm text-danger">Last check failed. {provider.lastCheckError}</p>}
       {provider.credentials.length > 0 && <Credentials provider={provider} run={run} busy={busy} />}
+      {provider.credentials.length === 0 && provider.enabled && (
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <Button disabled={busy} onClick={() => run(() => catalogApi.checkProvider(provider.id), "Connection works.")}>Test connection</Button>
+          {provider.lastCheckedAt && <span className="text-xs text-fg-faint">Last connected {when(provider.lastCheckedAt)}</span>}
+        </div>
+      )}
       {provider.approvalRequired && (
         <label className="mt-3 flex items-start gap-2 text-xs text-fg-dim">
           <input
@@ -173,10 +193,10 @@ function ProviderCard({ provider, onChanged }: { provider: ProviderInfo; onChang
             onChange={(e) => run(() => catalogApi.setApproved(provider.id, e.target.checked))}
             className="mt-0.5"
           />
-          <span>I confirm: {provider.approvalRequired}</span>
+          <span>I confirm that {provider.approvalRequired}</span>
         </label>
       )}
-      {busy && <p className="mt-2 flex items-center gap-2 text-sm text-fg-dim"><Loader2 className="h-4 w-4 animate-spin" /> Working…</p>}
+      {busy && <p role="status" className="mt-2 flex items-center gap-2 text-sm text-fg-dim"><Loader2 className="h-4 w-4 animate-spin" /> Working…</p>}
       {message && <p className={cn("mt-2 text-sm", message.ok ? "text-fg-dim" : "text-danger")} role="status">{message.text}</p>}
     </li>
   );
@@ -185,19 +205,13 @@ function ProviderCard({ provider, onChanged }: { provider: ProviderInfo; onChang
 function AudioEngineRow() {
   const engine = usePlayerStore((s) => s.engine);
   return (
-    <div className="mb-8 rounded-lg bg-elevated p-4">
-      <div className="flex items-center gap-3">
-        <span className="font-medium">Audio engine</span>
-        <span className="rounded bg-white/10 px-1.5 py-0.5 text-[11px] text-fg-dim">
-          {engine === "mpv" ? "mpv (native)" : engine === "html" ? "Browser fallback" : "Starts with the first track"}
-        </span>
-      </div>
-      <p className="mt-2 text-sm text-fg-dim">
-        {engine === "html"
-          ? "mpv wasn't found, so the built-in browser player is used. It can't play providers that need an authorization header. Run `npm run setup:mpv`."
-          : "Playback runs through a bundled mpv process: accurate duration, seeking, and provider streams."}
-      </p>
-    </div>
+    <SettingRow title="Audio engine" detail={engine === "html"
+      ? "Some streaming sources and audio effects are unavailable with basic playback."
+      : "Your desktop player handles local files and streaming music."}>
+      <span className="settings-badge" data-active={engine === "mpv"}>
+        {engine === "mpv" ? "Native" : engine === "html" ? "Basic" : "Starts with the first track"}
+      </span>
+    </SettingRow>
   );
 }
 
@@ -207,56 +221,47 @@ function GoogleAccountCard() {
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [clientId, setClientId] = useState("");
-  const [codeVerifier, setCodeVerifier] = useState<string | null>(null);
-  const pollInterval = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [clientSecret, setClientSecret] = useState("");
+  const [attemptId, setAttemptId] = useState<string | null>(null);
 
   const loadStatus = useCallback(async () => {
     try {
-      const s = await authApi.status();
-      setStatus({ connected: s.connected, email: s.email, name: s.name, picture: s.picture, expiresAt: s.expiresAt });
+      setStatus(await authApi.status());
       setError(null);
-    } catch (e) {
-      setError(errorMessage(e));
+    } catch (error) {
+      setError(errorMessage(error));
     }
   }, []);
 
-  useEffect(() => {
-    void loadStatus();
-    pollInterval.current = setInterval(() => void loadStatus(), 5000);
-    return () => {
-      if (pollInterval.current) clearInterval(pollInterval.current);
-    };
-  }, [loadStatus]);
+  useEffect(() => { void loadStatus(); }, [loadStatus]);
 
   const startConnect = async () => {
     setBusy(true);
     setError(null);
     setMessage(null);
     try {
-      await authApi.setClientId(clientId.trim());
-      const response = await authApi.connect();
-      setCodeVerifier(response.codeVerifier);
-      window.open(response.authUrl, "_blank");
-      setMessage({ ok: true, text: "Google sign-in page opened. Complete it in your browser, then click 'I've signed in'." });
-    } catch (e) {
-      setError(errorMessage(e));
+      const response = await authApi.connect(clientId.trim() || undefined, clientSecret.trim() || undefined);
+      setClientSecret("");
+      setAttemptId(response.attemptId);
+      setMessage({ ok: true, text: "Complete sign-in in your browser, then click ‘I’ve signed in’." });
+    } catch (error) {
+      setError(errorMessage(error));
     } finally {
       setBusy(false);
     }
   };
 
   const completeConnect = async () => {
-    if (!codeVerifier) {
+    if (!attemptId) {
       setError("No sign-in session started. Click 'Connect Google Account' first.");
       return;
     }
     setBusy(true);
     setError(null);
     try {
-      await authApi.callback("", codeVerifier);
-      setCodeVerifier(null);
+      setStatus(await authApi.callback(attemptId));
+      setAttemptId(null);
       setMessage({ ok: true, text: "Google account connected." });
-      await loadStatus();
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -272,6 +277,7 @@ function GoogleAccountCard() {
       setStatus({ connected: false, email: null, name: null, picture: null, expiresAt: null });
       setMessage({ ok: true, text: "Google account disconnected." });
     } catch (e) {
+      await loadStatus();
       setError(errorMessage(e));
     } finally {
       setBusy(false);
@@ -279,69 +285,77 @@ function GoogleAccountCard() {
   };
 
   return (
-    <div className="mb-8 rounded-lg bg-elevated p-4">
-      <div className="mb-3 flex items-center gap-3">
-        <User className="h-5 w-5" />
-        <span className="font-medium">Google Account</span>
+    <div className="settings-card">
+      <div className="settings-heading mb-2">
+        <User aria-hidden="true" />
+        <h3>Google Account</h3>
+        {status && <span className="settings-badge ml-auto" data-active={status.connected}>{status.connected ? "Connected" : "Not connected"}</span>}
       </div>
-      {!status && <p className="text-sm text-fg-dim">Checking connection status…</p>}
+      {!status && !error && <p role="status" className="text-sm text-fg-dim">Checking connection status…</p>}
+      {!status && error && <Button onClick={() => void loadStatus()}>Retry Google status</Button>}
       {status && !status.connected && (
         <>
           <div className="space-y-3">
-            <div className="flex flex-col gap-2">
-              <label className="text-xs text-fg-faint">Google OAuth client ID</label>
-              <input
-                type="text"
-                value={clientId}
-                onChange={(e) => setClientId(e.target.value)}
-                placeholder="Leave empty to use NOCTANE_GOOGLE_CLIENT_ID env var"
-                className="h-9 w-64 rounded-md bg-surface px-3 text-sm text-fg placeholder:text-fg-faint focus:outline-none focus:ring-1 focus:ring-accent"
-              />
-            </div>
-            <div className="flex gap-2">
+            <details className="settings-connection">
+              <summary>Google connection settings</summary>
+              <label className="settings-row">Google OAuth client ID
+                <input type="text" spellCheck={false} autoComplete="off" name="google-client" value={clientId} onChange={(e) => setClientId(e.target.value)}
+                  placeholder="Use the saved client ID" className="app-input h-9 w-64 px-3" />
+              </label>
+              <label className="settings-row">Google desktop client secret
+                <input type="password" name="google-secret" autoComplete="off" value={clientSecret} onChange={(e) => setClientSecret(e.target.value)}
+                  placeholder="Use the saved client secret" className="app-input h-9 w-64 px-3" />
+              </label>
+            </details>
+            <div className="settings-actions">
               <Button onClick={startConnect} disabled={busy} className="flex items-center gap-2"><LogIn className="h-4 w-4" />Connect Google Account</Button>
-              {codeVerifier && <Button onClick={completeConnect} disabled={busy} variant="primary" className="flex items-center gap-2"><Check className="h-4 w-4" />I've signed in</Button>}
+              {attemptId && <Button onClick={completeConnect} disabled={busy} variant="primary" className="flex items-center gap-2"><Check className="h-4 w-4" />I've signed in</Button>}
             </div>
           </div>
           <p className="mt-2 text-xs text-fg-faint">
-            This signs you into Google for YouTube Data access. It does NOT enable YouTube Music playback through mpv and does not bypass YouTube's bot challenge.
+            Connect to access your Google account data. Music playback works separately.
           </p>
         </>
       )}
       {status?.connected && (
         <div className="space-y-3">
           <div className="flex items-center gap-3">
-            {status.picture && <img src={status.picture} alt="" className="h-10 w-10 rounded-full" />}
+            {status.picture && <img src={status.picture} alt="" width="40" height="40" referrerPolicy="no-referrer" onError={(event) => { event.currentTarget.hidden = true; }} className="h-10 w-10 rounded-full" />}
             <div>
-              <p className="font-medium">{status.name || status.email}</p>
-              <p className="text-xs text-fg-faint">{status.email}</p>
+              <p className="font-medium">{status.name || status.email || "Google Account"}</p>
+              {status.name && <p className="text-xs text-fg-faint">{status.email}</p>}
             </div>
           </div>
-          <Button onClick={doDisconnect} disabled={busy} variant="ghost" className="flex items-center gap-2"><LogOut className="h-4 w-4" />Disconnect</Button>
+          <Button onClick={doDisconnect} disabled={busy} variant="ghost" className="settings-danger"><LogOut className="h-4 w-4" />Disconnect</Button>
         </div>
       )}
-      {error && <p className="mt-2 text-sm text-danger">{error}</p>}
+      {error && <p role="alert" className="mt-2 text-sm text-danger">{error}</p>}
       {message && <p className={cn("mt-2 text-sm", message.ok ? "text-fg-dim" : "text-danger")} role="status">{message.text}</p>}
-      {busy && <p className="mt-2 flex items-center gap-2 text-sm text-fg-dim"><Loader2 className="h-4 w-4 animate-spin" /> Working…</p>}
+      {busy && <p role="status" className="mt-2 flex items-center gap-2 text-sm text-fg-dim"><Loader2 className="h-4 w-4 animate-spin" /> Working…</p>}
     </div>
   );
+}
+
+function DiscordProgress() {
+  const position = useProgressStore((s) => Math.floor(s.positionMs / 1000));
+  const duration = useProgressStore((s) => Math.floor(s.durationMs / 1000));
+  return duration > 0 ? <div className="tabular-nums">{formatDuration(position * 1000)} / {formatDuration(duration * 1000)}</div> : null;
 }
 
 function DiscordRichPresenceCard() {
   const [settings, setSettings] = useState<DiscordSettings>(DEFAULT_DISCORD_SETTINGS);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
-  const [connected, setConnected] = useState(false);
+  const [loadedSettings, setLoadedSettings] = useState(false);
   const track = usePlayerStore(currentTrack);
   const status = usePlayerStore((s) => s.status);
-  const progress = useProgressStore();
 
   const refresh = useCallback(async () => {
     try {
       const loaded = await discordApi.getSettings();
       const next = { ...DEFAULT_DISCORD_SETTINGS, ...loaded };
       setSettings(next);
-      setDiscordSettings(next);
+      setLoadedSettings(true);
       const status = await refreshConnectionStatus();
       setConnectionStatusText(status);
     } catch (e) {
@@ -367,7 +381,7 @@ function DiscordRichPresenceCard() {
     );
   };
 
-  const [connectionStatusLabel, setConnectionStatusLabel] = useState<string>("Disconnected");
+  const [connectionStatusLabel, setConnectionStatusLabel] = useState("Checking…");
 
   const set = <K extends keyof DiscordSettings>(key: K, value: DiscordSettings[K]) => setSettings((s) => ({ ...s, [key]: value }));
 
@@ -377,10 +391,9 @@ function DiscordRichPresenceCard() {
     try {
       const next = { ...settings };
       await discordApi.setSettings(next);
-      setDiscordSettings(next);
+      setDiscordSettings(next, false);
       setSettings(next);
       if (!next.enabled) {
-        await discordApi.clearPresence().catch(() => {});
         setConnectionStatusLabel("Disconnected");
       } else if (applyPresence) {
         await syncDiscordPresence(true);
@@ -398,8 +411,7 @@ function DiscordRichPresenceCard() {
   const clearNow = async () => {
     setBusy(true);
     try {
-      await discordApi.clearPresence();
-      setConnected(false);
+      await clearDiscordActivity();
       setMessage({ ok: true, text: "Discord presence cleared." });
     } catch (e) {
       setMessage({ ok: false, text: errorMessage(e) });
@@ -408,93 +420,122 @@ function DiscordRichPresenceCard() {
     }
   };
 
+  const privateSession = useSettingsStore((state) => state.privateSession);
+  const shareListening = useSettingsStore((state) => state.shareListening);
   const preview = (() => {
+    if (!loadedSettings) return message?.ok === false ? "Reload Discord settings to see a preview." : "Loading settings…";
+    if (privateSession || !shareListening) return "Listening activity is private.";
     if (!settings.enabled) return "Rich Presence is disabled.";
     if (settings.displayMode === "disabled") return "Display mode is disabled.";
-    if (!track) return "No track is currently playing.";
+    if (!track || status === "idle") return "No track is currently playing.";
     if (settings.hideLocalFiles && track.source.kind === "local") return "Local files are hidden from presence.";
     if (settings.hideYoutubeMusic && track.source.kind === "catalog" && track.source.provider === "youtubemusic") return "YouTube tracks are hidden from presence.";
-    if (settings.displayMode === "minimal") return status === "paused" ? "Paused in Noctane" : "Listening in Noctane";
-    if (settings.displayMode === "custom_text") return `${settings.customDetails || "Listening in Noctane"}${settings.customState ? ` — ${settings.customState}` : ""}`;
-    const parts = [settings.showArtist ? track.artistName : null, settings.showAlbum ? track.albumTitle : null].filter(Boolean);
-    return `${settings.showTitle ? track.title : "Listening in Noctane"}${parts.length ? ` — ${parts.join(" • ")}` : ""}`;
+    const minimal = settings.displayMode === "minimal";
+    const current = settings.displayMode === "current_track";
+    const art = current && settings.showArtwork && settings.useAlbumArtwork && track.artworkSrc?.startsWith("https://")
+      ? track.artworkSrc : null;
+    const logo = settings.showNoctaneLogo || settings.useNoctaneBranding;
+    const parts = [settings.showArtist && track.artistName, settings.showAlbum && track.albumTitle,
+      settings.showStatus && (status === "paused" ? "Paused" : "Playing")].filter(Boolean);
+    const minimalText = status === "paused" ? "Paused in Noctane" : "Listening in Noctane";
+    const details = minimal ? (settings.showStatus ? minimalText : "Noctane")
+      : current ? (settings.showTitle ? discordText(track.title) : "Listening in Noctane")
+      : settings.customDetails || "Listening in Noctane";
+    const state = minimal ? "" : current ? discordText(parts.join(" • ")) : settings.customState;
+    return <div className="settings-actions">
+      {art ? <img src={art} alt="" width={44} height={44} className="rounded-md" referrerPolicy="no-referrer" />
+        : logo && <NoctaneMark className="w-10 text-accent" />}
+      <div className="min-w-0 flex-1">
+        <strong>{details}</strong>
+        {state && <div>{state}</div>}
+        {current && settings.showTimestamps && status === "playing" && <DiscordProgress />}
+      </div>
+    </div>;
   })();
 
   return (
-    <div className="mb-8 rounded-lg bg-elevated p-4">
-      <div className="mb-3 flex items-center gap-3">
-        <Disc3 className="h-5 w-5" />
-        <span className="font-medium">Discord Rich Presence</span>
+    <section className="settings-card">
+      <div className="settings-heading">
+        <Disc3 aria-hidden="true" />
+        <h3>Discord Rich Presence</h3>
+        <span role="status" className="settings-badge" data-active={connectionStatusLabel === "Connected"}>
+          <span className="sr-only">Connection status</span>
+          {connectionStatusLabel}
+        </span>
         <span className="ml-auto flex items-center gap-2 text-xs text-fg-faint">
           {settings.enabled ? "On" : "Off"}
-          <Switch checked={settings.enabled} label={settings.enabled ? "Disable Discord Rich Presence" : "Enable Discord Rich Presence"} onChange={(on) => set("enabled", on)} />
+          <Switch checked={settings.enabled} disabled={busy || !loadedSettings} label={settings.enabled ? "Disable Discord Rich Presence" : "Enable Discord Rich Presence"} onChange={(on) => set("enabled", on)} />
         </span>
       </div>
       <p className="text-sm text-fg-dim">
-        Shows what Noctane is playing in Discord using Noctane's shared Discord application. No client ID is needed —
-        Noctane connects to the Discord desktop client automatically. Local file paths are never sent to Discord.
+        Share what you’re playing with Discord on this computer. Your file paths stay private.
       </p>
-      <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        <label className="flex flex-col gap-1 text-xs text-fg-faint sm:col-span-2">
-          Connection status
-          <span className={cn("mt-1 text-sm font-medium", connectionStatusLabel === "Connected" ? "text-accent" : connectionStatusLabel === "Discord not running" ? "text-fg-dim" : "text-danger")}>
-            {connectionStatusLabel}
-          </span>
-        </label>
-        <label className="flex flex-col gap-1 text-xs text-fg-faint">
-          Display mode
-          <select value={settings.displayMode} onChange={(e) => set("displayMode", e.target.value as DiscordSettings["displayMode"])} className="h-9 rounded-md bg-surface px-3 text-sm text-fg focus:outline-none focus:ring-1 focus:ring-accent">
-            <option value="current_track">Current track</option>
-            <option value="custom_text">Custom text</option>
-            <option value="minimal">Minimal</option>
-            <option value="disabled">Disabled</option>
-          </select>
-        </label>
-        <div className="rounded-md bg-surface/60 p-3 text-xs text-fg-dim">
-          <div className="mt-1">Current status: {status}</div>
-          {track && <div className="mt-1 truncate">Current track: {track.title}{track.artistName ? ` — ${track.artistName}` : ""}</div>}
-          {progress.durationMs > 0 && <div className="mt-1">Progress: {Math.floor(progress.positionMs / 1000)}s / {Math.floor(progress.durationMs / 1000)}s</div>}
-        </div>
+      <SettingRow title="Display mode">
+        <select aria-label="Display mode" disabled={busy || !loadedSettings} value={settings.displayMode} onChange={(e) => set("displayMode", e.target.value as DiscordSettings["displayMode"])}>
+          <option value="current_track">Current track</option>
+          <option value="custom_text">Custom text</option>
+          <option value="minimal">Minimal</option>
+          <option value="disabled">Disabled</option>
+        </select>
+      </SettingRow>
+      {settings.displayMode === "custom_text" && <div className="settings-columns mb-4">
         <label className="flex flex-col gap-1 text-xs text-fg-faint">
           Custom details
-          <input type="text" value={settings.customDetails} onChange={(e) => set("customDetails", e.target.value)} disabled={settings.displayMode !== "custom_text"} className="h-9 rounded-md bg-surface px-3 text-sm text-fg disabled:opacity-50 focus:outline-none focus:ring-1 focus:ring-accent" />
+          <input type="text" autoComplete="off" name="details" disabled={busy} value={settings.customDetails} maxLength={128} onChange={(e) => set("customDetails", e.target.value)} />
         </label>
         <label className="flex flex-col gap-1 text-xs text-fg-faint">
           Custom state
-          <input type="text" value={settings.customState} onChange={(e) => set("customState", e.target.value)} disabled={settings.displayMode !== "custom_text"} className="h-9 rounded-md bg-surface px-3 text-sm text-fg disabled:opacity-50 focus:outline-none focus:ring-1 focus:ring-accent" />
+          <input type="text" autoComplete="off" name="state" disabled={busy} value={settings.customState} maxLength={128} onChange={(e) => set("customState", e.target.value)} />
         </label>
-      </div>
-      <div className="mt-4 grid gap-2 text-sm text-fg-dim sm:grid-cols-2">
+      </div>}
+      <div className="settings-columns text-sm text-fg-dim">
         {([
-          ["showTitle", "Show title"],
-          ["showArtist", "Show artist"],
-          ["showAlbum", "Show album"],
-          ["showArtwork", "Show artwork (HTTPS URL only)"],
-          ["showNoctaneLogo", "Show Noctane branding fallback"],
-          ["showTimestamps", "Show timestamps while playing"],
-          ["showStatus", "Show playing/paused status"],
-          ["useAlbumArtwork", "Prefer album artwork when available"],
-          ["hideLocalFiles", "Hide local files"],
-          ["hideYoutubeMusic", "Hide YouTube tracks"],
-        ] as const).map(([key, label]) => (
-          <label key={key} className="flex items-center gap-2">
-            <input type="checkbox" checked={settings[key]} onChange={(e) => set(key, e.target.checked)} />
-            <span>{label}</span>
-          </label>
+          ["Track details", [
+            ["showTitle", "Show title"],
+            ["showArtist", "Show artist"],
+            ["showAlbum", "Show album"],
+            ["showTimestamps", "Show elapsed time"],
+            ["showStatus", "Show playback status"],
+          ]],
+          ["Artwork", [
+            ["showArtwork", "Show online artwork"],
+            ["useAlbumArtwork", "Prefer album artwork"],
+            ["showNoctaneLogo", "Use Noctane logo for missing art"],
+          ]],
+          ["Privacy", [
+            ["hideLocalFiles", "Hide local files"],
+            ["hideYoutubeMusic", "Hide YouTube tracks"],
+          ]],
+        ] as const).map(([group, options]) => (
+          <fieldset key={group} disabled={busy || !loadedSettings} className="min-w-0">
+            <legend className="mb-1 font-semibold text-fg">{group}</legend>
+            {options.map(([key, label]) => (
+              <label key={key} className="flex items-center gap-2">
+                <input type="checkbox" checked={settings[key]} onChange={(e) => set(key, e.target.checked)} />
+                <span>{label}</span>
+              </label>
+            ))}
+          </fieldset>
         ))}
       </div>
-      <div className="mt-4 rounded-md bg-surface/60 p-3">
+      {track && <div className="settings-actions mt-3 text-xs text-fg-faint">
+        <span className="capitalize">{status}</span>
+        <span className="min-w-0 flex-1">{track.title}{track.artistName ? ` — ${track.artistName}` : ""}</span>
+        <DiscordProgress />
+      </div>}
+      <div className="settings-inset mt-4" role="group" aria-label="Discord preview">
         <div className="text-xs font-medium text-fg-faint">Preview</div>
         <div className="mt-1 text-sm text-fg">{preview}</div>
       </div>
       <div className="mt-4 flex flex-wrap items-center gap-2">
-        <Button variant="primary" disabled={busy} onClick={() => void save(true)}><Save className="h-4 w-4" />Save and apply</Button>
-        <Button disabled={busy} onClick={() => void save(false)}>Save</Button>
+        {!loadedSettings && message && <Button onClick={() => void refresh()}>Reload Discord settings</Button>}
+        <Button variant="primary" disabled={busy || !loadedSettings} onClick={() => void save(true)}><Save className="h-4 w-4" />Save and apply</Button>
+        <Button disabled={busy || !loadedSettings} onClick={() => void save(false)}>Save</Button>
         <Button variant="ghost" disabled={busy} onClick={() => void clearNow()}>Clear presence</Button>
       </div>
-      {busy && <p className="mt-2 flex items-center gap-2 text-sm text-fg-dim"><Loader2 className="h-4 w-4 animate-spin" /> Working…</p>}
+      {busy && <p role="status" className="mt-2 flex items-center gap-2 text-sm text-fg-dim"><Loader2 className="h-4 w-4 animate-spin" /> Working…</p>}
       {message && <p className={cn("mt-2 text-sm", message.ok ? "text-fg-dim" : "text-danger")} role="status">{message.text}</p>}
-    </div>
+    </section>
   );
 }
 
@@ -503,6 +544,7 @@ function ArtworkDebugSection() {
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   const openLog = async () => {
+    setMessage(null);
     try {
       const path = await artworkLogOpen();
       setLogPath(path);
@@ -512,21 +554,13 @@ function ArtworkDebugSection() {
   };
 
   return (
-    <div className="mb-8 rounded-lg bg-elevated p-4">
-      <div className="mb-3 flex items-center gap-3">
-        <FolderOpen className="h-5 w-5" />
-        <span className="font-medium">Artwork Debug Log</span>
-      </div>
-      <p className="text-sm text-fg-dim">
-        Writes artwork pipeline diagnostics to <code className="text-fg-faint">%APPDATA%\\com.noctane.musicplayer\\logs\\artwork-debug.log</code>.
-        Click the button to open the log file in Notepad after browsing Home, Search, or playing a track.
-      </p>
-      <Button onClick={openLog} className="flex items-center gap-2">
-        <FolderOpen className="h-4 w-4" /> Open Artwork Debug Log
-      </Button>
+    <>
+      <SettingRow title="Artwork debug log" detail="Open the artwork diagnostics file in your default text editor.">
+        <Button onClick={openLog}><FolderOpen size={16} />Open Artwork Debug Log</Button>
+      </SettingRow>
       {logPath && <p className="mt-2 text-xs text-fg-faint">Log file: {logPath}</p>}
       {message && <p className={cn("mt-2 text-sm", message.ok ? "text-fg-dim" : "text-danger")} role="status">{message.text}</p>}
-    </div>
+    </>
   );
 }
 
@@ -535,6 +569,7 @@ function ExportPlaybackDiagnostics() {
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
 
   const exportLog = async () => {
+    setMessage(null);
     try {
       const path = await perfLogExport();
       setExportPath(path);
@@ -544,51 +579,22 @@ function ExportPlaybackDiagnostics() {
   };
 
   return (
-    <div className="mb-8 rounded-lg bg-elevated p-4">
-      <div className="mb-3 flex items-center gap-3">
-        <Download className="h-5 w-5" />
-        <span className="font-medium">Export Playback Diagnostics</span>
-      </div>
-      <p className="text-sm text-fg-dim">
-        Exports the playback diagnostic log to <code className="text-fg-faint">%APPDATA%\\com.noctane.musicplayer\\logs\\playback-diagnostics.txt</code>.
-        This contains timing events for playback start, yt-dlp stream resolution, prefetch, and cache hits/misses.
-        Share this file when reporting playback latency issues.
-      </p>
-      <Button onClick={exportLog} className="flex items-center gap-2">
-        <Download className="h-4 w-4" /> Export Diagnostics
-      </Button>
+    <>
+      <SettingRow title="Playback diagnostics" detail="Export playback, stream resolution, prefetch and cache timings to the logs folder.">
+        <div className="settings-actions">
+          <Button onClick={exportLog} className="flex items-center gap-2">
+            <Download className="h-4 w-4" /> Export Diagnostics
+          </Button>
+          <Button onClick={() => {
+            setMessage(null);
+            void perfLogOpenFolder().catch((error) => setMessage({ ok: false, text: errorMessage(error) }));
+          }}><FolderOpen className="h-4 w-4" />Open log folder</Button>
+        </div>
+      </SettingRow>
       {exportPath && <p className="mt-2 text-xs text-fg-faint">Exported to: {exportPath}</p>}
       {message && <p className={cn("mt-2 text-sm", message.ok ? "text-fg-dim" : "text-danger")} role="status">{message.text}</p>}
-    </div>
+    </>
   );
-}
-
-const BYTES_PER_GB = 1024 * 1024 * 1024;
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let i = 0;
-  while (value >= 1024 && i < units.length - 1) {
-    value /= 1024;
-    i++;
-  }
-  const digits = i === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2;
-  return `${value.toFixed(digits).replace(/\.0+$/, "")} ${units[i]}`;
-}
-
-function formatLimit(status: { unlimited: boolean; limitBytes: number | null; defaultLimitBytes: number }): string {
-  if (status.unlimited) return "Unlimited";
-  const bytes = status.limitBytes ?? status.defaultLimitBytes;
-  return formatBytes(bytes);
-}
-
-function limitInputFromStatus(status: { unlimited: boolean; limitBytes: number | null; defaultLimitBytes: number }): string {
-  const bytes = status.unlimited ? status.defaultLimitBytes : (status.limitBytes ?? status.defaultLimitBytes);
-  const gb = bytes / BYTES_PER_GB;
-  const rounded = Math.round(gb * 100) / 100;
-  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2).replace(/\.?0+$/, "");
 }
 
 function CacheSection() {
@@ -646,29 +652,31 @@ function CacheSection() {
     if (busy) return;
     if (unlimited) {
       await run("setUnlimited", () => cacheApi.setUnlimited(), async () => {
-        const enforced = await cacheApi.enforceLimit().catch(() => null);
         const refreshed = await cacheApi.getStatus();
         syncForm(refreshed);
-        setNotice({ ok: true, text: enforced ? "Cache set to Unlimited. Size-based eviction is disabled." : "Cache set to Unlimited." });
+        setNotice({ ok: true, text: "Cache set to Unlimited. Size-based eviction is disabled." });
       });
       return;
     }
-    const gb = Number.parseFloat(limitGb);
-    if (!Number.isFinite(gb) || gb <= 0) {
+    const gb = Number(limitGb);
+    if (!Number.isSafeInteger(Math.round(gb * BYTES_PER_GB)) || gb <= 0) {
       setNotice({ ok: false, text: "Enter a finite cache limit greater than 0 GB, or enable Unlimited." });
       return;
     }
     const bytes = Math.max(1, Math.round(gb * BYTES_PER_GB));
     await run("saveLimit", () => cacheApi.setLimit(bytes), async () => {
-      let enforced: EnforceCacheLimitResult | null = null;
+      let enforced;
       try {
         enforced = await cacheApi.enforceLimit();
-      } catch {
-        // Limit was saved; refresh status and report enforcement issue below if needed.
+      } catch (error) {
+        syncForm((await cacheApi.getStatus()));
+        setNotice({ ok: false, text: `Limit saved. Enforcement failed: ${errorMessage(error)}` });
+        return;
       }
-      const refreshed = await cacheApi.getStatus();
-      syncForm(refreshed);
-      if (enforced && enforced.entriesEvicted > 0) {
+      syncForm(await cacheApi.getStatus());
+      if (enforced.limitBytes != null && enforced.usageBytesAfter > enforced.limitBytes) {
+        setNotice({ ok: false, text: "Limit saved. Some cache entries remain above the limit because they could not be evicted." });
+      } else if (enforced.entriesEvicted > 0) {
         setNotice({ ok: true, text: `Cache limit set to ${formatBytes(bytes)}. Evicted ${enforced.entriesEvicted} eligible entr${enforced.entriesEvicted === 1 ? "y" : "ies"} (${formatBytes(enforced.bytesFreed)} freed).` });
       } else {
         setNotice({ ok: true, text: `Cache limit set to ${formatBytes(bytes)}.` });
@@ -699,6 +707,8 @@ function CacheSection() {
       syncForm(refreshed);
       if (result.unlimited) {
         setNotice({ ok: true, text: "Unlimited mode: size-based eviction is disabled." });
+      } else if (result.limitBytes != null && result.usageBytesAfter > result.limitBytes) {
+        setNotice({ ok: false, text: "Cache is still above the limit. Some remaining entries could not be evicted." });
       } else if (result.entriesEvicted > 0) {
         setNotice({ ok: true, text: `Evicted ${result.entriesEvicted} eligible entr${result.entriesEvicted === 1 ? "y" : "ies"} (${formatBytes(result.bytesFreed)} freed).` });
       } else {
@@ -707,177 +717,354 @@ function CacheSection() {
     });
   };
 
-  const usageBytes = status?.usageBytes ?? 0;
-  const defaultLimitBytes = status?.defaultLimitBytes ?? 20 * BYTES_PER_GB;
-  const configuredLimitBytes = status?.unlimited ? null : (status?.limitBytes ?? defaultLimitBytes);
-  const usageRatio = configuredLimitBytes && configuredLimitBytes > 0
-    ? Math.min(1, usageBytes / configuredLimitBytes)
-    : Math.min(1, usageBytes / Math.max(defaultLimitBytes, 1));
-  const barWidth = status?.unlimited ? (usageBytes > 0 ? Math.max(0.08, Math.min(1, usageBytes / Math.max(defaultLimitBytes, 1))) : 0) : usageRatio;
-
   return (
-    <div className="mb-8 rounded-lg bg-elevated p-4">
-      <div className="mb-3 flex items-center gap-3">
-        <Database className="h-5 w-5" />
-        <span className="font-medium">Cache</span>
-        {status && <span className="ml-auto text-xs text-fg-faint">{status.readyTrackCount} ready cached {status.readyTrackCount === 1 ? "track" : "tracks"}</span>}
-      </div>
-      <p className="mb-4 text-sm text-fg-dim">
-        Persistent audio cache. Clearing removes only eligible cached files; files currently in use or protected are skipped.
-      </p>
-
-      {loading && !status && <p className="flex items-center gap-2 text-sm text-fg-dim"><Loader2 className="h-4 w-4 animate-spin" /> Loading cache status…</p>}
-
-      {status && (
-        <>
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
-              <span className="text-fg">
-                {formatBytes(usageBytes)} used
-                {status.unlimited ? <span className="text-fg-dim"> · Unlimited</span> : configuredLimitBytes ? <span className="text-fg-dim"> of {formatBytes(configuredLimitBytes)}</span> : null}
-              </span>
-              <span className="text-xs text-fg-faint">Limit: {formatLimit(status)} · Ready tracks: {status.readyTrackCount}</span>
-            </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-white/10" aria-label="Cache usage">
-              <div
-                className={cn("h-2 rounded-full transition-all", status.unlimited ? "bg-accent/70" : "bg-accent")}
-                style={{ width: `${Math.max(0, Math.min(1, barWidth)) * 100}%` }}
-              />
-            </div>
-          </div>
-
-          <div className="mt-4 flex flex-wrap items-end gap-3">
-            <label className={cn("flex flex-col gap-1 text-xs text-fg-faint", unlimited && "opacity-60")}>
-              Cache limit (GB)
-              <input
-                type="number"
-                min="0.1"
-                step="0.1"
-                inputMode="decimal"
-                value={limitGb}
-                onChange={(e) => setLimitGb(e.target.value)}
-                disabled={busy !== null || unlimited}
-                className="h-9 w-32 rounded-md bg-surface px-3 text-sm text-fg focus:outline-none focus:ring-1 focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50"
-              />
-            </label>
-            <label className="flex h-9 items-center gap-2 text-sm text-fg-dim">
-              <input
-                type="checkbox"
-                checked={unlimited}
-                disabled={busy !== null}
-                onChange={(e) => setUnlimited(e.target.checked)}
-              />
-              Unlimited
-            </label>
-            <Button variant="primary" disabled={busy !== null} onClick={() => void applyLimit()}>
-              {busy === "saveLimit" || busy === "setUnlimited" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
-              Apply limit
-            </Button>
-          </div>
-
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <Button variant="ghost" disabled={busy !== null} onClick={() => void enforceLimit()}>
-              {busy === "enforce" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Database className="h-4 w-4" />}
-              Enforce limit
-            </Button>
-            <Button disabled={busy !== null} onClick={() => void clearCache()}>
-              {busy === "clear" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-              Clear cache
-            </Button>
-          </div>
-        </>
-      )}
-
-      {busy && <p className="mt-3 flex items-center gap-2 text-sm text-fg-dim"><Loader2 className="h-4 w-4 animate-spin" /> Working…</p>}
-      {error && <p className="mt-3 text-sm text-danger" role="status">Cache status error: {error}</p>}
+    <section className="settings-card" aria-label="Audio cache">
+      <CacheControls status={status} busy={busy} loading={loading} limitGb={limitGb} unlimited={unlimited}
+        setLimitGb={setLimitGb} setUnlimited={setUnlimited} applyLimit={applyLimit}
+        enforceLimit={enforceLimit} clearCache={clearCache} />
+      {error && <p className="mt-3 text-sm text-danger" role="status">Cache status error: {error} <button type="button" className="underline" onClick={() => void loadStatus(true)}>Retry</button></p>}
       {notice && <p className={cn("mt-3 text-sm", notice.ok ? "text-fg-dim" : "text-danger")} role="status">{notice.text}</p>}
+    </section>
+  );
+}
+
+const SETTING_TABS: { id: string; label: string; icon: typeof Music; terms: string }[] = [
+  { id: "account", label: "Account", icon: User, terms: "profile display name username email password Google sign in devices deletion" },
+  { id: "general", label: "General", icon: SlidersHorizontal, terms: "language decimal mark startup launch minimised window tray open on updates" },
+  { id: "playback", label: "Playback", icon: Headphones, terms: "volume autoplay gapless crossfade duration normalize silence output device audio quality equalizer" },
+  { id: "shortcuts", label: "Shortcuts", icon: Keyboard, terms: "keyboard media keys global Ctrl Space track menu" },
+  { id: "appearance", label: "Appearance", icon: Palette, terms: "theme color mode accent density interface sounds ambient glow reduce motion glass blur opacity" },
+  { id: "background", label: "Personalization", icon: Zap, terms: "custom colors motion speed brightness film grain vignette saturation hue shift looks" },
+  { id: "sources", label: "Integrations", icon: PlugZap, terms: "Discord YouTube Music SoundCloud MassiveMusic Rich Presence" },
+  { id: "storage", label: "Cache", icon: Database, terms: "audio artwork limit unlimited disk usage" },
+  { id: "library", label: "Library", icon: LibraryBig, terms: "music folders scan import" },
+  { id: "downloads", label: "Downloads", icon: Download, terms: "folder local import offline music" },
+  { id: "notifications", label: "Notifications", icon: Bell, terms: "track change playlist updates fullscreen releases news" },
+  { id: "privacy", label: "Privacy", icon: Shield, terms: "private session listening history searches export sharing" },
+  { id: "advanced", label: "Advanced", icon: Settings, terms: "hardware acceleration audio buffer exclusive performance overlay logging developer diagnostics reset" },
+  { id: "about", label: "About", icon: Info, terms: "version updates terms of service licenses" },
+];
+
+function SettingRow({ title, detail, children }: { title: string; detail?: React.ReactNode; children?: React.ReactNode }) {
+  return (
+    <div className="settings-row">
+      <div className="settings-label">{title}{detail && <div className="settings-detail">{detail}</div>}</div>
+      {children}
     </div>
   );
 }
 
-const SETTING_TABS: { id: string; label: string; icon: typeof Music }[] = [
-  { id: "account", label: "Account", icon: User },
-  { id: "general", label: "General", icon: Zap },
-  { id: "appearance", label: "Appearance", icon: Zap },
-  { id: "background", label: "Background", icon: Music },
-  { id: "playback", label: "Playback", icon: Music },
-  { id: "library", label: "Library", icon: Music },
-  { id: "storage", label: "Storage & Cache", icon: Database },
-  { id: "sources", label: "Sources", icon: PlugZap },
-  { id: "notifications", label: "Notifications", icon: Music },
-  { id: "shortcuts", label: "Shortcuts", icon: Music },
-  { id: "privacy", label: "Privacy", icon: Music },
-  { id: "advanced", label: "Advanced", icon: Settings },
-  { id: "about", label: "About", icon: Music },
-];
-
-function stubPanel(title: string, description: string, children: React.ReactNode) {
-  return (
-    <GlassPanel strong className="p-6 space-y-4">
-      <div>
-        <h3 className="text-lg font-bold text-fg">{title}</h3>
-        <p className="text-sm text-fg-faint">{description}</p>
-      </div>
-      {children}
-    </GlassPanel>
-  );
+function UnavailableRow({ title, detail }: { title: string; detail: string }) {
+  return <SettingRow title={title} detail={detail}><span className="settings-badge">Unavailable</span></SettingRow>;
 }
 
-function unavailable(text: string) {
-  return <span className="settings-unavailable">Unavailable: {text}</span>;
-}
-
-function SettingRow({ title, detail, children }: { title: string; detail?: string; children?: React.ReactNode }) {
-  return <div className="settings-row"><div className="min-w-0"><p className="font-medium">{title}</p>{detail && <p className="mt-1 text-xs text-fg-faint">{detail}</p>}</div>{children}</div>;
-}
+type AccountField = Parameters<typeof supabaseApi.updateUser>[0];
 
 function AccountPanel() {
   const user = useAuthStore((s) => s.user);
   const status = useAuthStore((s) => s.session_status);
-  return <GlassPanel strong className="space-y-5 p-5">
-    <section className="rounded-xl bg-elevated p-4">
-      <div className="flex flex-wrap items-center gap-4"><div className="flex h-14 w-14 items-center justify-center rounded-full bg-accent/20 text-accent"><User /></div><div className="min-w-0 flex-1"><p className="text-lg font-bold">{user?.name || "Local listener"}</p><p className="truncate text-sm text-fg-faint">{user ? `@${user.userId} · ${user.email}` : `Account status: ${status}`}</p></div><Button onClick={() => user ? navigate({ page: "profile", id: user.userId }) : navigate({ page: "auth" })}>{user ? "View profile" : "Sign in"}</Button></div>
+  const authBusy = useAuthStore((s) => s.loading || !s.initialized);
+  const retrySession = useAuthStore((s) => s.refreshStatus);
+  const canRetrySession = status === "stored_session_offline" || status === "restore_failed";
+  const authError = useAuthStore((s) => s.error);
+  const [active, setActive] = useState<AccountField | null>(null);
+  const [value, setValue] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<{ text: string; error?: boolean } | null>(null);
+  const fields = [
+    { field: "displayName", label: "Display name", type: "text", complete: "nickname", current: user?.name },
+    { field: "username", label: "Username", type: "text", complete: "username", current: user?.username },
+    { field: "email", label: "Email", type: "email", complete: "email", current: user?.email },
+    { field: "password", label: "Password", type: "password", complete: "new-password", current: "" },
+  ] as const;
+
+  const closeEditor = () => { setActive(null); setValue(""); };
+  const save = async (field: AccountField) => {
+    if (!user || saving || authBusy) return;
+    setSaving(true);
+    setMessage(null);
+    try {
+      const updated = await supabaseApi.updateUser(field, value);
+      if (useAuthStore.getState().user?.userId !== user.userId) return;
+      useAuthStore.getState().applyStatus(updated);
+      setMessage({ text: field === "email" && updated.email !== value.trim()
+        ? "Email change requested. Check your email to confirm." : "Account change saved." });
+      closeEditor();
+    } catch (error) {
+      setMessage({ text: errorMessage(error), error: true });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <div className="settings-account">
+    <section className="account-settings-header">
+      <AccountIdentity />
+      <div className="account-actions">
+        {canRetrySession && <Button disabled={authBusy} onClick={() => void retrySession()}>Retry session</Button>}
+        <Button disabled={authBusy} onClick={() => user ? navigate({ page: "profile", id: "me" }) : navigate({ page: "auth" })}>{user ? "View profile" : "Sign in"}</Button>
+        {(user || ["stored_session_offline", "session_invalid", "refresh_required"].includes(status)) &&
+          <Button variant="ghost" disabled={authBusy || saving} onClick={() => {
+            closeEditor(); setMessage(null); void useAuthStore.getState().signOut();
+          }}><LogOut size={16} aria-hidden="true" />Sign out</Button>}
+      </div>
+      {authError && <p role="status" className="w-full text-sm text-danger">{authError}</p>}
     </section>
-    <section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Sign-in</h3><SettingRow title="Username" detail={user ? `@${user.userId}` : "Not signed in"}>{unavailable("profile username editing needs a Supabase profile update endpoint.")}</SettingRow><SettingRow title="Email" detail={user?.email ?? "No account email"}>{unavailable("email changes need a verified Supabase account-management flow.")}</SettingRow><SettingRow title="Password">{unavailable("password updates need a verified account-management flow.")}</SettingRow></section>
+    <section className="settings-card">
+      <h3>Profile and sign-in</h3>
+      {!user && <p className="mt-1 text-xs text-fg-dim">Sign in to edit your profile and email address.</p>}
+      {fields.filter(({ field }) => field !== "password" || user?.provider === "email").map(({ field, label, type, complete, current }) => {
+        const action = field === "displayName" ? "Edit display name" : `Change ${label.toLowerCase()}`;
+        return <SettingRow key={field} title={label} detail={user && field !== "password" && active !== field
+          ? current?.trim() || "Not set" : null}>
+          {user && active === field ? <form className="account-edit" onSubmit={(event) => { event.preventDefault(); void save(field); }}>
+            <input aria-label={`New ${label.toLowerCase()}`} className="app-input" type={type} name={field} spellCheck={false} autoComplete={complete} value={value} autoFocus
+              onChange={(event) => setValue(event.target.value)} required disabled={saving} />
+            <Button type="submit" variant="primary" disabled={saving || !value.trim()}>{saving ? "Saving…" : "Save"}</Button>
+            <Button variant="ghost" disabled={saving} onClick={closeEditor}>Cancel</Button>
+          </form> : <Button variant="ghost" disabled={!user || authBusy || saving} onClick={() => {
+            setActive(field); setValue(current ?? ""); setMessage(null);
+          }}>{action}</Button>}
+        </SettingRow>;
+      })}
+      {message && <p role={message.error ? "alert" : "status"} className={cn("pt-2 text-sm", message.error ? "text-danger" : "text-fg-dim")}>{message.text}</p>}
+    </section>
     <GoogleAccountCard />
-    <section className="rounded-xl bg-elevated p-4"><h3 className="mb-2 font-semibold">Devices</h3>{unavailable("there is no trusted-device/session listing or remote sign-out endpoint in the current Supabase integration.")}</section>
-    <section className="rounded-xl bg-elevated p-4"><h3 className="mb-2 font-semibold">Account deletion</h3>{unavailable("permanent account deletion requires a server-side Supabase administrative endpoint and confirmation flow.")}</section>
-  </GlassPanel>;
+    <section className="settings-card">
+      <UnavailableRow title="Devices" detail="Your account doesn’t support a list of signed-in devices." />
+      <UnavailableRow title="Account deletion" detail="You can’t delete this account from Noctane." />
+    </section>
+  </div>;
+}
+
+function NativeStatus({ loading, saving, error, reload }: {
+  loading: boolean; saving: boolean; error: string | null; reload: () => Promise<void>;
+}) {
+  if (loading || saving) return <p role="status" className="text-sm text-fg-dim">{loading ? "Loading settings…" : "Saving settings…"}</p>;
+  if (error) return <div role="status" className="settings-actions text-sm text-danger">{error}<Button onClick={() => void reload()}>Retry</Button></div>;
+  return null;
 }
 
 function GeneralPanel() {
-  return stubPanel("General", "Language, startup and window behaviour.", <div className="space-y-4">
-    <section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Language & region</h3><SettingRow title="Language" detail="The interface currently ships in English."><select disabled aria-label="Language" className="app-input px-3 py-2"><option>English</option></select></SettingRow><SettingRow title="Decimal mark" detail="Ratings and numbers currently use the system locale.">{unavailable("locale-aware number formatting is not wired to app preferences.")}</SettingRow></section>
-    <section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Startup</h3><SettingRow title="Launch when I sign in">{unavailable("Windows startup registration requires an autostart plugin and OS lifecycle wiring.")}</SettingRow><SettingRow title="Start minimised">{unavailable("startup arguments and window visibility restoration are not implemented.")}</SettingRow><SettingRow title="Open on" detail="The app currently starts on Home.">{unavailable("saved startup routing is not implemented.")}</SettingRow></section>
-    <section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Window</h3><SettingRow title="Show tray icon">{unavailable("the Tauri tray plugin and tray menu are not configured.")}</SettingRow><SettingRow title="When I close the window">{unavailable("close-to-tray and quit lifecycle handling are not configured.")}</SettingRow></section>
-    <section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Updates</h3><SettingRow title="Update automatically">{unavailable("no Tauri updater plugin, signed update endpoint, or release channel is configured.")}</SettingRow></section>
-  </div>);
+  const desktop = useNativePreference(settingsApi.desktop);
+  const decimalMark = useSettingsStore((state) => state.decimalMark);
+  const startupPage = useSettingsStore((state) => state.startupPage);
+  const set = useSettingsStore((state) => state.setPreference);
+  const window = desktop.value?.window;
+  const changeWindow = (patch: Partial<WindowPreferences>) => void desktop.save(() => settingsApi.saveWindow(patch));
+  const blocked = desktop.loading || desktop.saving || !window;
+  return <>
+    <NativeStatus {...desktop} />
+    {desktop.value?.errors.map((error) => <p role="status" key={error} className="text-sm text-danger">{error}</p>)}
+    <section className="settings-card">
+      <h3>Language &amp; region</h3>
+      <SettingRow title="Language" detail="English is the installed interface language."><select disabled aria-label="Language" className="app-input"><option>English</option></select></SettingRow>
+      <SettingRow title="Decimal mark" detail="Used for numbers such as disk usage and import counts.">
+        <select aria-label="Decimal mark" className="app-input" value={decimalMark} onChange={(e) => set("decimalMark", e.target.value as typeof decimalMark)}>
+          <option value="system">System</option><option value="point">Point (1.5)</option><option value="comma">Comma (1,5)</option>
+        </select>
+      </SettingRow>
+    </section>
+    <section className="settings-card">
+      <h3>Startup</h3>
+      <SettingRow title="Launch when I sign in" detail="Open Noctane when you sign in to your computer.">
+        <Switch label="Launch when I sign in" checked={desktop.value?.autostart === true} disabled={blocked || desktop.value?.autostart == null} onChange={(enabled) => void desktop.save(async (current) => ({ ...current, autostart: await settingsApi.autostart(enabled) }))} />
+      </SettingRow>
+      <SettingRow title="Start minimised" detail="Keep the main window minimised at launch."><Switch label="Start minimised" checked={window?.startMinimized ?? false} disabled={blocked} onChange={(startMinimized) => changeWindow({ startMinimized })} /></SettingRow>
+      <SettingRow title="Open on" detail="The page displayed at the next launch.">
+        <select aria-label="Open on" className="app-input" value={startupPage} onChange={(e) => set("startupPage", e.target.value as typeof startupPage)}>
+          <option value="home">Home</option><option value="library">Library</option><option value="liked">Liked Songs</option><option value="search">Search</option>
+        </select>
+      </SettingRow>
+    </section>
+    <section className="settings-card">
+      <h3>Window</h3>
+      <SettingRow title="Show tray icon" detail="Access Noctane from the system tray."><Switch label="Show tray icon" checked={window?.showTray ?? false} disabled={blocked} onChange={(showTray) => changeWindow({ showTray, closeAction: !showTray && window?.closeAction === "tray" ? "minimize" : window?.closeAction ?? "quit" })} /></SettingRow>
+      <SettingRow title="When I close the window" detail={!window?.showTray ? "Enable the tray icon to keep Noctane running in the tray." : undefined}>
+        <select aria-label="When I close the window" className="app-input" value={window?.closeAction ?? "quit"} disabled={blocked} onChange={(e) => changeWindow({ closeAction: e.target.value as WindowPreferences["closeAction"] })}>
+          <option value="quit">Quit Noctane</option><option value="minimize">Minimise</option><option value="tray" disabled={!window?.showTray}>Keep running in tray</option>
+        </select>
+      </SettingRow>
+    </section>
+    <section className="settings-card"><h3>Updates</h3><UnavailableRow title="Update automatically" detail="Check for updates manually in About." /></section>
+  </>;
 }
 
 function AppearancePanel() {
+  const theme = useSettingsStore((s) => s.theme);
   const accent = useSettingsStore((s) => selectionAccent(s.accent).color);
   const density = useSettingsStore((s) => s.density);
+  const interfaceSounds = useSettingsStore((s) => s.interfaceSounds);
   const ambientGlow = useSettingsStore((s) => s.ambientGlow);
   const reduceMotion = useSettingsStore((s) => s.reduceMotion);
   const glassBlur = useSettingsStore((s) => s.glassBlur);
   const glassOpacity = useSettingsStore((s) => s.glassOpacity);
   const set = useSettingsStore((s) => s.setPreference);
-  return <GlassPanel strong className="space-y-5 p-5">
-    <section className="rounded-xl bg-elevated p-4"><h3 className="font-semibold">Theme</h3><SettingRow title="Accent colour" detail="Color for selection markers. Buttons and focus outlines use the shared palette."><div className="flex gap-2">{selectionAccents.map(({ color, label }) => <button key={color} type="button" aria-label={`${label} accent`} title={label} aria-pressed={accent === color} onClick={() => set("accent", color)} className={cn("h-7 w-7 rounded-full", accent === color && "ring-2 ring-fg ring-offset-2 ring-offset-elevated")} style={{ backgroundColor: color }} />)}</div></SettingRow></section>
-    <section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Interface</h3><SettingRow title="Density" detail="Scales interface text and spacing."><select aria-label="Density" value={density} onChange={(e) => set("density", e.target.value as "comfortable" | "compact")} className="rounded-lg bg-surface px-3 py-2 text-fg"><option value="comfortable">Comfortable</option><option value="compact">Compact</option></select></SettingRow><SettingRow title="Interface sounds" detail="Click and navigation sounds">{unavailable("the app has no UI sound effects or audio setting service.")}</SettingRow><SettingRow title="Ambient glow" detail="Show the animated background canvas."><Switch checked={ambientGlow} label="Ambient glow" onChange={(v) => set("ambientGlow", v)} /></SettingRow><SettingRow title="Reduce motion" detail="Reduce motion throughout the interface."><Switch checked={reduceMotion} label="Reduce motion" onChange={(v) => set("reduceMotion", v)} /></SettingRow></section>
-    <section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Dialog effects</h3><SettingRow title="Glass blur" detail={`${glassBlur} px`}><input aria-label="Glass blur" type="range" min="0" max="50" value={glassBlur} onChange={(e) => set("glassBlur", Number(e.target.value))} /></SettingRow><SettingRow title="Glass opacity" detail={`${glassOpacity}%`}><input aria-label="Glass opacity" type="range" min="2" max="30" value={glassOpacity} onChange={(e) => set("glassOpacity", Number(e.target.value))} /></SettingRow></section>
-  </GlassPanel>;
+  return <>
+    <section className="settings-card">
+      <h3>Theme</h3>
+      <SettingRow title="Color mode" detail="System follows your desktop appearance.">
+        <select aria-label="Color mode" value={theme} className="app-input" onChange={(event) => {
+          const value = event.currentTarget.value;
+          if (value === "dark" || value === "light" || value === "system") set("theme", value);
+        }}>
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+          <option value="system">System</option>
+        </select>
+      </SettingRow>
+      <SettingRow title="Accent color" detail="Changes buttons, playback states, and focus indicators.">
+        <div className="settings-swatches" role="group" aria-label="Accent color">
+          {selectionAccents.map(({ color, label }) => (
+            <button type="button" key={color} aria-label={`${label} accent`} title={label}
+              aria-pressed={accent === color} onClick={() => set("accent", color)} style={{ backgroundColor: color }}>
+              {accent === color && <Check size={16} strokeWidth={3} aria-hidden="true" />}
+            </button>
+          ))}
+        </div>
+      </SettingRow>
+    </section>
+    <section className="settings-card">
+      <h3>Interface</h3>
+      <SettingRow title="Density" detail="Adjust text size and spacing.">
+        <select aria-label="Density" value={density} onChange={(e) => set("density", e.target.value as "comfortable" | "compact")}>
+          <option value="comfortable">Comfortable</option><option value="compact">Compact</option>
+        </select>
+      </SettingRow>
+      <SettingRow title="Interface sounds" detail="Play sounds for clicks and navigation.">
+        <Switch label="Interface sounds" checked={interfaceSounds} onChange={(value) => set("interfaceSounds", value)} />
+      </SettingRow>
+      <SettingRow title="Ambient glow" detail="Add subtle color behind the workspace and Now Playing artwork.">
+        <Switch checked={ambientGlow} label="Ambient glow" onChange={(v) => set("ambientGlow", v)} />
+      </SettingRow>
+      <SettingRow title="Reduce motion" detail="Limit transitions and background movement.">
+        <Switch checked={reduceMotion} label="Reduce motion" onChange={(v) => set("reduceMotion", v)} />
+      </SettingRow>
+    </section>
+    <section className="settings-card">
+      <h3>Glass</h3>
+      <SettingRow title="Glass blur">
+        <SettingRange label="Glass blur" max={50} value={glassBlur} display={`${glassBlur} px`} onChange={(v) => set("glassBlur", v)} />
+      </SettingRow>
+      <SettingRow title="Glass opacity">
+        <SettingRange label="Glass opacity" min={2} max={30} value={glassOpacity} onChange={(v) => set("glassOpacity", v)} />
+      </SettingRow>
+    </section>
+  </>;
 }
 
 function PlaybackPanel() {
   const volume = usePlayerStore((s) => s.volume);
   const setVolume = usePlayerStore((s) => s.setVolume);
   const engine = usePlayerStore((s) => s.engine);
-  return <GlassPanel strong className="space-y-4 p-5"><AudioEngineRow /><section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Playback</h3><SettingRow title="Output volume" detail="Controls the active playback engine."><input aria-label="Output volume" type="range" min="0" max="1" step="0.01" value={volume} onChange={(e) => setVolume(Number(e.target.value))} /></SettingRow></section><section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Playback processing</h3>{["Gapless playback", "Crossfade", "Normalize volume", "Skip silence", "Autoplay similar music", "Output device", "Streaming and download quality", "Equalizer"].map((label) => <SettingRow key={label} title={label}>{unavailable(`the ${engine === "mpv" ? "mpv engine integration" : "browser fallback"} exposes no app-level API for this control.`)}</SettingRow>)}</section></GlassPanel>;
+  const autoplay = usePlayerStore((s) => s.autoplay);
+  const audio = useNativePreference(settingsApi.audio);
+  const devices = useNativePreference(settingsApi.audioDevices);
+  const capabilities = useNativePreference(settingsApi.audioCapabilities);
+  const disabled = audio.loading || audio.saving || audio.value == null || engine !== "mpv";
+  const setAudio = (patch: Partial<AudioPreferences>) => void audio.save(() => settingsApi.saveAudio(patch));
+  const { value } = audio;
+  const output = value?.outputDevice ?? "auto";
+  const crossfadeSeconds = value?.crossfadeSeconds ?? 0;
+  const crossfadeAvailable = capabilities.value?.crossfade === true && !value?.exclusive;
+  return <>
+    <section className="settings-card">
+      <h3>Listening</h3>
+      <AudioEngineRow />
+      <SettingRow title="Output volume" detail="Set the volume for Noctane.">
+        <SettingRange label="Output volume" max={1} step={0.01} value={volume} display={`${Math.round(volume * 100)}%`} onChange={setVolume} />
+      </SettingRow>
+      <SettingRow title="Autoplay similar music" detail="Add recommendations as the queue runs low.">
+        <Switch label="Autoplay similar music" checked={autoplay} onChange={usePlayerStore.getState().setAutoplay} />
+      </SettingRow>
+    </section>
+    <section className="settings-card">
+      <h3>Playback processing</h3>
+      <NativeStatus {...audio} />
+      {engine === "html" && <p className="py-2 text-sm text-fg-faint">Audio effects need native playback.</p>}
+      <SettingRow title="Gapless playback" detail="Keep audio output open between tracks. Streams may still take time to load.">
+        <Switch label="Gapless playback" checked={value?.gapless ?? false} disabled={disabled} onChange={(gapless) => setAudio({ gapless })} />
+      </SettingRow>
+      <SettingRow title="Crossfade" detail={
+        !crossfadeAvailable
+          ? "Requires native Linux playback with shared audio output."
+          : "Overlaps automatic transitions for local tracks, YouTube Music, and SoundCloud. Manual skips and MassiveMusic use standard transitions."
+      }>
+        <Switch label="Crossfade" checked={crossfadeSeconds > 0} disabled={disabled || !crossfadeAvailable}
+          onChange={(enabled) => setAudio({ crossfadeSeconds: enabled ? 4 : 0 })} />
+      </SettingRow>
+      <SettingRow title="Crossfade duration" detail={crossfadeSeconds ? undefined : "Turn on crossfade to choose a duration."}>
+        <select aria-label="Crossfade duration" className="app-input" value={crossfadeSeconds}
+          disabled={disabled || !crossfadeAvailable || crossfadeSeconds === 0}
+          onChange={(event) => setAudio({ crossfadeSeconds: Number(event.currentTarget.value) })}>
+          <option value={0}>Off</option>
+          {Array.from({ length: 12 }, (_, index) => index + 1).map((seconds) =>
+            <option key={seconds} value={seconds}>{seconds} s</option>)}
+        </select>
+      </SettingRow>
+      <SettingRow title="Normalize volume" detail="Applies track ReplayGain when the recording includes it.">
+        <Switch label="Normalize volume" checked={value?.normalize ?? false} disabled={disabled} onChange={(normalize) => setAudio({ normalize })} />
+      </SettingRow>
+      <SettingRow title="Skip silence" detail="Removes sustained silence below −55 dB.">
+        <Switch label="Skip silence" checked={value?.skipSilence ?? false} disabled={disabled} onChange={(skipSilence) => setAudio({ skipSilence })} />
+      </SettingRow>
+    </section>
+    <section className="settings-card">
+      <h3>Output and quality</h3>
+      <SettingRow title="Output device" detail={output !== "auto" && devices.value ? devices.value?.find((device) => device.name === output)?.description ?? "Selected device unavailable" : undefined}>
+        <select aria-label="Output device" className="app-input" value={output} disabled={disabled || devices.loading} onChange={(e) => setAudio({ outputDevice: e.target.value })}>
+          <option value="auto">System default</option>
+          {output !== "auto" && !devices.value?.some((device) => device.name === output) && <option value={output}>{output} (unavailable)</option>}
+          {devices.value?.filter((device) => device.name !== "auto").map((device) => <option value={device.name} key={device.name}>{device.description}</option>)}
+        </select>
+      </SettingRow>
+      {engine === "mpv" && <NativeStatus {...devices} />}
+      <SettingRow title="YouTube Music audio quality" detail={
+        value?.quality === "dataSaver"
+          ? "Requests the lowest available audio-only format for new plays."
+          : "Requests the best available audio-only format for new plays."
+      }>
+        <select aria-label="YouTube Music audio quality" className="app-input"
+          value={value?.quality ?? "bestAvailable"} disabled={disabled}
+          onChange={(event) => {
+            const quality = event.currentTarget.value;
+            if (quality === "bestAvailable" || quality === "dataSaver") setAudio({ quality });
+          }}>
+          <option value="bestAvailable">Best available</option>
+          <option value="dataSaver" disabled={capabilities.value?.youtubeDataSaver !== true}>
+            {capabilities.value?.youtubeDataSaver === false ? "Data saver (unavailable)" : "Data saver"}
+          </option>
+        </select>
+      </SettingRow>
+      {engine === "mpv" && <NativeStatus {...capabilities} />}
+      <SettingRow title="Equalizer">
+        <select aria-label="Equalizer" className="app-input" value={value?.equalizer ?? "flat"} disabled={disabled} onChange={(e) => setAudio({ equalizer: e.target.value as AudioPreferences["equalizer"] })}>
+          <option value="flat">Flat</option><option value="bass">Bass boost</option><option value="treble">Treble boost</option>
+        </select>
+      </SettingRow>
+    </section>
+  </>;
+}
+
+const LEGACY_FOLDERS = "noctane.library-folders";
+
+async function loadLibraryFolders() {
+  const saved = await settingsApi.folders();
+  if (saved !== null) return saved;
+  const legacy = localStorage.getItem(LEGACY_FOLDERS);
+  if (legacy === null) return [];
+  const paths: unknown = JSON.parse(legacy);
+  if (!Array.isArray(paths) || !paths.every((path) => typeof path === "string")) {
+    throw new Error("The old music folder list could not be read.");
+  }
+  const migrated = await settingsApi.saveFolders(paths, true);
+  localStorage.removeItem(LEGACY_FOLDERS);
+  return migrated;
 }
 
 function LibraryPanel() {
-  const [folders, setFolders] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem("noctane.library-folders") ?? "[]") as string[]; } catch { return []; } });
+  const libraryFolders = useNativePreference(loadLibraryFolders);
+  const folders = libraryFolders.value ?? [];
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [progress, setProgress] = useState<{ processed: number; total: number; currentPath: string } | null>(null);
@@ -890,62 +1077,341 @@ function LibraryPanel() {
     }).then((unlisten) => {
       if (disposed) unlisten();
       else off = unlisten;
-    }).catch(() => undefined);
+    }).catch((error) => {
+      if (!disposed) setMessage(`Could not subscribe to scan progress: ${errorMessage(error)}`);
+    });
     return () => {
       disposed = true;
       off?.();
     };
   }, []);
-  const saveFolders = (next: string[]) => { setFolders(next); try { localStorage.setItem("noctane.library-folders", JSON.stringify(next)); } catch { setMessage("Could not save folder list in this WebView storage."); } };
   const scan = async (paths: string[]) => {
     if (!paths.length || busy) return;
-    setBusy(true); setProgress(null); setMessage("Scanning selected folders…");
-    try { const report = await libraryApi.importPaths(paths); await refresh(); setMessage(`Scan finished: ${report.added} added, ${report.skipped} unchanged, ${report.failed.length} failed.`); }
-    catch (e) { setMessage(`Scan failed: ${errorMessage(e)}`); }
-    finally { setBusy(false); setProgress(null); }
+    setBusy(true);
+    setProgress(null);
+    setMessage("Scanning selected folders…");
+    try {
+      const report = await libraryApi.importPaths(paths);
+      await refresh();
+      setMessage(`Scan finished. ${report.added} added, ${report.skipped} unchanged, ${report.failed.length} failed.`);
+    } catch (error) {
+      setMessage(`Scan failed: ${errorMessage(error)}`);
+    } finally {
+      setBusy(false);
+      setProgress(null);
+    }
   };
-  const addFolders = async () => { try { const paths = await pickMusicFolders(); if (!paths.length) return; const next = [...new Set([...folders, ...paths])]; saveFolders(next); await scan(paths); } catch (e) { setMessage(`Folder selection failed: ${errorMessage(e)}`); } };
-  return stubPanel("Library", "Import music into the local SQLite library.", <div className="space-y-4">
-    <section className="rounded-xl bg-elevated p-4"><div className="flex items-center justify-between gap-3"><h3 className="font-semibold">Music folders</h3><Button disabled={busy} onClick={() => void addFolders()}><FolderOpen className="h-4 w-4" />Add folder</Button></div><p className="my-2 text-xs text-fg-faint">Folders are rescanned only when you choose Add folder or Rescan. Background watching is not implemented; the selected folder list is stored in this WebView.</p>{folders.length ? <ul className="divide-y divide-white/10">{folders.map((folder) => <li key={folder} className="flex items-center gap-3 py-3"><span className="min-w-0 flex-1 truncate text-sm">{folder}</span><Button disabled={busy} onClick={() => void scan([folder])}>Rescan</Button><Button disabled={busy} variant="ghost" onClick={() => saveFolders(folders.filter((p) => p !== folder))}>Remove</Button></li>)}</ul> : <p className="py-3 text-sm text-fg-faint">No folders selected.</p>}{folders.length > 1 && <Button disabled={busy} onClick={() => void scan(folders)}><RefreshCw className="h-4 w-4" />Rescan all</Button>}{progress && <p className="mt-2 truncate text-xs text-fg-faint">{progress.processed}/{progress.total}: {progress.currentPath}</p>}{message && <p className="mt-2 text-sm text-fg-dim" role="status">{message}</p>}</section>
-    <section className="rounded-xl bg-elevated p-4"><h3 className="font-semibold">Organisation</h3><p className="mt-2 text-sm text-fg-faint">The local library currently uses the existing track and album ordering in its views. Per-preference grouping and sorting are not yet supported by the library store.</p></section>
-  </div>);
+  const addFolders = () => libraryFolders.save(async (current) => {
+    const paths = await pickMusicFolders();
+    if (!paths.length) return current;
+    const saved = await settingsApi.saveFolders([...new Set([...current, ...paths])]);
+    await scan(paths);
+    return saved;
+  });
+  const disabled = busy || libraryFolders.loading || libraryFolders.saving || libraryFolders.value == null;
+  return <>
+    <section className="settings-card">
+      <div className="settings-heading justify-between"><h3>Music folders</h3><Button variant="primary" disabled={disabled} onClick={() => void addFolders()}><FolderOpen className="h-4 w-4" />Add folder</Button></div>
+      <NativeStatus {...libraryFolders} />
+      <p className="my-2 text-xs text-fg-faint">Adding or rescanning a folder imports music from all its subfolders. Removing it here keeps previously imported tracks.</p>
+      {folders.length ? <ul className="divide-y divide-line">{folders.map((folder) =>
+        <li key={folder} className="settings-actions py-3"><FolderOpen size={16} aria-hidden="true" /><span className="min-w-0 flex-1 select-text" title={folder}>{folder}</span>
+          <Button disabled={disabled} onClick={() => void scan([folder])}>Rescan</Button>
+          <Button disabled={disabled} variant="ghost" className="settings-danger" onClick={() => void libraryFolders.save((current) => settingsApi.saveFolders(current.filter((path) => path !== folder)))}>Remove</Button>
+        </li>)}</ul> : libraryFolders.value && <p className="settings-inset mt-4 text-sm text-fg-dim">No folders selected.</p>}
+      {folders.length > 1 && <Button disabled={disabled} onClick={() => void scan(folders)}><RefreshCw className="h-4 w-4" />Rescan all</Button>}
+      {(busy && progress) && <p role="status" className="mt-2 text-xs text-fg-faint">{progress.processed}/{progress.total}: {progress.currentPath}</p>}
+      {message && <p className="mt-2 text-sm text-fg-dim" role="status">{message}</p>}
+    </section>
+    <p className="text-sm text-fg-dim">To sort your library, select a column heading in Songs.</p>
+  </>;
 }
 
 function NotificationsPanel() {
-  return stubPanel("Notifications", "Choose what Noctane tells you about.", <section className="rounded-xl bg-elevated px-4">{["Track change notifications", "New releases", "Playlist updates", "Product news and tips", "Do not disturb when fullscreen"].map((label) => <SettingRow key={label} title={label}>{unavailable("Tauri has no notification plugin or notification delivery service configured.")}</SettingRow>)}</section>);
+  const trackNotifications = useSettingsStore((state) => state.trackNotifications);
+  const playlistNotifications = useSettingsStore((state) => state.playlistNotifications);
+  const muteFullscreen = useSettingsStore((state) => state.muteFullscreenNotifications);
+  const set = useSettingsStore((state) => state.setPreference);
+  return <>
+    <section className="settings-card">
+      <h3>Desktop notifications</h3>
+      <SettingRow title="Track change notifications" detail="Show a desktop notification when a different track starts.">
+        <Switch label="Track change notifications" checked={trackNotifications} onChange={(value) => set("trackNotifications", value)} />
+      </SettingRow>
+      <SettingRow title="Playlist updates" detail="Show a notification for changes to local library playlists.">
+        <Switch label="Playlist updates" checked={playlistNotifications} onChange={(value) => set("playlistNotifications", value)} />
+      </SettingRow>
+      <SettingRow title="Do not disturb when fullscreen" detail="Silence desktop notifications while an app is in full screen.">
+        <Switch label="Do not disturb when fullscreen" checked={muteFullscreen} onChange={(value) => set("muteFullscreenNotifications", value)} />
+      </SettingRow>
+    </section>
+    <section className="settings-card">
+      <h3>News and releases</h3>
+      <UnavailableRow title="New releases" detail="New release alerts aren’t available yet." />
+      <UnavailableRow title="Product news and tips" detail="Noctane doesn’t send product announcements." />
+    </section>
+  </>;
+}
+
+function KeyCombo({ keys }: { keys: string }) {
+  return <span className="settings-keys">
+    {keys.split(" ").map((key) => <kbd key={key}>{key}</kbd>)}
+  </span>;
 }
 
 function ShortcutsPanel() {
-  return stubPanel("Shortcuts", "Keyboard and media keys.", <><section className="rounded-xl bg-elevated px-4"><SettingRow title="Jump to anything"><kbd className="rounded bg-white/10 px-2 py-1">Ctrl K</kbd></SettingRow><SettingRow title="Play / pause, next and previous">Use the controls in the player bar.</SettingRow><SettingRow title="Track menu">Use the labeled actions on each track row.</SettingRow></section><section className="rounded-xl bg-elevated px-4"><SettingRow title="Use media keys">{unavailable("OS media-key registration is not configured.")}</SettingRow><SettingRow title="Global shortcuts">{unavailable("Tauri global-shortcut plugin is not configured.")}</SettingRow></section></>);
+  const desktop = useNativePreference(settingsApi.desktop);
+  const disabled = desktop.loading || desktop.saving || !desktop.value?.shortcutsAvailable;
+  const change = (patch: Partial<WindowPreferences>) => void desktop.save(() => settingsApi.saveWindow(patch));
+  return <>
+    <section className="settings-card">
+      <h3>In Noctane</h3>
+      <SettingRow title="Jump to anything"><KeyCombo keys="Ctrl K" /></SettingRow>
+      <SettingRow title="Play / pause"><KeyCombo keys="Space" /></SettingRow>
+      <SettingRow title="Next track"><KeyCombo keys="Ctrl →" /></SettingRow>
+      <SettingRow title="Previous track"><KeyCombo keys="Ctrl ←" /></SettingRow>
+      <SettingRow title="Track menu" detail="Focus a track action, then open its menu."><span className="settings-actions"><KeyCombo keys="Tab" /> then <KeyCombo keys="Enter" /></span></SettingRow>
+    </section>
+    <section className="settings-card">
+      <h3>System controls</h3>
+      <NativeStatus {...desktop} />
+      {desktop.value?.shortcutsAvailable === false && <p role="status" className="text-sm text-fg-dim">Desktop shortcuts are unavailable in this session.</p>}
+      {desktop.value?.errors.map((error) => <p role="status" key={error} className="text-sm text-danger">{error}</p>)}
+      <SettingRow title="Use media keys"><Switch label="Use media keys" checked={desktop.value?.window.mediaKeys ?? false} disabled={disabled} onChange={(mediaKeys) => change({ mediaKeys })} /></SettingRow>
+      <SettingRow title="Global shortcuts" detail={
+        <div className="settings-actions mt-2">
+          <KeyCombo keys="Ctrl Shift Space" /><KeyCombo keys="Ctrl Shift →" /><KeyCombo keys="Ctrl Shift ←" />
+        </div>
+      }>
+        <Switch label="Global shortcuts" checked={desktop.value?.window.globalShortcuts ?? false} disabled={disabled} onChange={(globalShortcuts) => change({ globalShortcuts })} />
+      </SettingRow>
+    </section>
+  </>;
 }
 
 function PrivacyPanel() {
   const [message, setMessage] = useState("");
+  const share = useSettingsStore((state) => state.shareListening);
+  const privateSession = useSettingsStore((state) => state.privateSession);
+  const set = useSettingsStore((state) => state.setPreference);
   const exportSettings = async () => {
-    try { const state = useSettingsStore.getState(); const { setPreference: _set, resetPreferences: _reset, saveCurrentLook: _save, applyLook: _apply, ...preferences } = state; await navigator.clipboard.writeText(JSON.stringify(preferences, null, 2)); setMessage("Appearance settings copied to the clipboard."); }
-    catch (e) { setMessage(`Could not copy settings: ${errorMessage(e)}`); }
+    try {
+      const { state } = JSON.parse(localStorage.getItem("noctane.settings") ?? "{}") as { state?: Record<string, unknown> };
+      await navigator.clipboard.writeText(JSON.stringify(state ?? {}, null, 2));
+      setMessage("Device settings copied to the clipboard.");
+    } catch (error) {
+      setMessage(`Could not copy settings: ${errorMessage(error)}`);
+    }
   };
-  return stubPanel("Privacy", "Control what you share.", <><section className="rounded-xl bg-elevated px-4">{["Share what I’m listening to", "Private session", "Public profile", "Send anonymous usage data"].map((label) => <SettingRow key={label} title={label}>{unavailable("there is no listening-history, public-profile privacy, or analytics preference endpoint to enforce this choice.")}</SettingRow>)}</section><section className="rounded-xl bg-elevated px-4"><SettingRow title="Clear listening history" detail="No listening-history store exists in this build.">{unavailable("there is no listening history data to clear.")}</SettingRow><SettingRow title="Export my settings" detail="Copies this device’s persisted appearance preferences; excludes credentials and account data."><Button onClick={() => void exportSettings()}><Download className="h-4 w-4" />Copy export</Button></SettingRow></section>{message && <p className="text-sm text-fg-dim" role="status">{message}</p>}</>);
+  return <>
+    <section className="settings-card">
+      <h3>Listening activity</h3>
+      <SettingRow title="Share what I’m listening to" detail="Allows the Discord integration to display listening activity when enabled.">
+        <Switch label="Share what I’m listening to" checked={share} onChange={(value) => set("shareListening", value)} />
+      </SettingRow>
+      <SettingRow title="Private session" detail="Pause listening history, recent searches and Discord activity.">
+        <Switch label="Private session" checked={privateSession} onChange={(value) => set("privateSession", value)} />
+      </SettingRow>
+      <UnavailableRow title="Public profile" detail="Profiles are visible only on this device." />
+      <SettingRow title="Send anonymous usage data" detail="No usage data is sent."><Switch label="Send anonymous usage data" checked={false} disabled onChange={() => {}} /></SettingRow>
+    </section>
+    <section className="settings-card">
+      <h3>On this device</h3>
+      <SettingRow title="Clear listening history" detail="Removes the tracks displayed in Recently Played.">
+        <Button className="settings-danger" variant="ghost" onClick={() => {
+          if (!window.confirm("Clear Recently Played on this device?")) return;
+          try {
+            useListeningHistoryStore.getState().clear();
+            setMessage("Recently Played cleared.");
+          } catch (error) {
+            setMessage(`Could not clear the stored history: ${errorMessage(error)}`);
+          }
+        }}>Clear history</Button>
+      </SettingRow>
+      <SettingRow title="Recent searches" detail="Immediately remove saved searches from this device.">
+        <Button className="settings-danger" variant="ghost" onClick={() => { useSearchHistory.getState().clear(); setMessage("Recent searches cleared."); }}>Clear searches</Button>
+      </SettingRow>
+      <SettingRow title="Export my settings" detail="Copy preferences to the clipboard, including saved looks and your downloads folder.">
+        <Button onClick={() => void exportSettings()}><Copy className="h-4 w-4" />Copy export</Button>
+      </SettingRow>
+    </section>
+    {message && <p className="text-sm text-fg-dim" role="status">{message}</p>}
+  </>;
 }
 
+const RELEASES_PAGE = "https://github.com/xlow12345/noctane-player-project/releases";
+const LICENSES = [
+  ["Tauri", "https://github.com/tauri-apps/tauri#license"],
+  ["React", "https://github.com/facebook/react/blob/main/LICENSE"],
+  ["TypeScript", "https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt"],
+  ["SQLite", "https://www.sqlite.org/copyright.html"],
+  ["mpv", "https://github.com/mpv-player/mpv/blob/master/Copyright"],
+] as const;
+
 function AboutPanel() {
-  return stubPanel("About", "Version and credits.", <><div className="flex items-center gap-4 rounded-xl bg-elevated p-4"><div className="flex h-12 w-12 items-center justify-center rounded-3xl bg-accent/10 text-accent"><Music className="h-6 w-6" /></div><div><div className="font-bold">Noctane</div><div className="text-xs text-fg-faint">Version 0.1.0 · Desktop build</div></div></div><section className="rounded-xl bg-elevated px-4"><SettingRow title="Check for updates">{unavailable("a signed Tauri updater and release endpoint are not configured.")}</SettingRow><SettingRow title="Terms of Service">{unavailable("the project does not define a published Terms of Service URL.")}</SettingRow><SettingRow title="Open-source licenses">{unavailable("a bundled license inventory page has not been generated.")}</SettingRow></section><div className="rounded-xl bg-elevated p-4"><h3 className="mb-2 font-semibold">Built with</h3><p className="text-sm text-fg-faint">Tauri 2, React 18, TypeScript, Rust, SQLite, and the mpv playback engine.</p></div></>);
+  const [busy, setBusy] = useState(false);
+  const [licenses, setLicenses] = useState(false);
+  const [status, setStatus] = useState("");
+  const [releaseAvailable, setReleaseAvailable] = useState(false);
+  return <>
+    <div className="settings-brand">
+      <NoctaneMark className="w-14 text-accent" />
+      <div><h3>Noctane</h3><p className="text-sm text-fg-dim">Version {version}</p></div>
+    </div>
+    <section className="settings-card">
+      <h3>Updates</h3>
+      <SettingRow title="Check for updates" detail={<span role="status">{status || "Check for the latest stable version of Noctane."}</span>}>
+        <Button disabled={busy} onClick={() => {
+          setBusy(true);
+          setStatus("");
+          setReleaseAvailable(false);
+          void settingsApi.checkUpdates().then((result) => {
+            setReleaseAvailable(result.updateAvailable);
+            setStatus(result.latest === null ? "No public stable release has been published." :
+              result.updateAvailable ? `Noctane ${result.latest} is available.` : `Installed version ${result.installed} is up to date.`);
+          }).catch((error) => setStatus(errorMessage(error))).finally(() => setBusy(false));
+        }}>{busy ? "Checking…" : "Check now"}</Button>
+      </SettingRow>
+      {releaseAvailable && <Button onClick={() => void openUrl(RELEASES_PAGE).catch((error) => setStatus(errorMessage(error)))}>Open release page</Button>}
+    </section>
+    <section className="settings-card">
+      <h3>Legal</h3>
+      <UnavailableRow title="Terms of Service" detail="Noctane’s terms have not been published." />
+      <SettingRow title="Open-source licenses" detail="View license notices for the projects used by Noctane.">
+        <Button aria-expanded={licenses} aria-controls="noctane-licenses" onClick={() => setLicenses((open) => !open)}>{licenses ? "Hide licenses" : "View licenses"}</Button>
+      </SettingRow>
+      {licenses && <div id="noctane-licenses" className="settings-actions mt-1">
+        {LICENSES.map(([name, url]) => <Button key={name} onClick={() => void openUrl(url).catch((error) => setStatus(errorMessage(error)))}>{name}<ExternalLink size={14} aria-hidden="true" /></Button>)}
+      </div>}
+    </section>
+  </>;
+}
+
+function DiagnosticsControls() {
+  const diagnostics = useNativePreference(settingsApi.diagnostics);
+  const disabled = diagnostics.loading || diagnostics.saving || diagnostics.value == null;
+  const current = diagnostics.value;
+  return <section className="settings-card">
+    <h3>Developer</h3>
+    <NativeStatus {...diagnostics} />
+    <SettingRow title="Developer mode" detail="Print detailed artwork diagnostics to the process console.">
+      <Switch label="Developer mode" checked={current?.developerMode ?? false} disabled={disabled} onChange={(developerMode) => void diagnostics.save((value) => settingsApi.saveDiagnostics({ ...value, developerMode }))} />
+    </SettingRow>
+    <SettingRow title="Log level" detail="Choose errors only, regular diagnostics, or detailed diagnostics.">
+      <select aria-label="Log level" className="app-input" value={current?.logLevel ?? "standard"} disabled={disabled} onChange={(e) => {
+        const logLevel = e.target.value as NonNullable<typeof current>["logLevel"];
+        void diagnostics.save((value) => settingsApi.saveDiagnostics({ ...value, logLevel }));
+      }}><option value="errors">Errors</option><option value="standard">Standard</option><option value="verbose">Verbose</option></select>
+    </SettingRow>
+    <SettingRow title="Performance logging" detail="Record timing for playback and cache operations.">
+      <Switch label="Performance logging" checked={current?.performanceLog ?? false} disabled={disabled} onChange={(performanceLog) => void diagnostics.save((value) => settingsApi.saveDiagnostics({ ...value, performanceLog }))} />
+    </SettingRow>
+    <SettingRow title="Artwork logging" detail="Record artwork loading and cache diagnostics.">
+      <Switch label="Artwork logging" checked={current?.artworkLog ?? false} disabled={disabled} onChange={(artworkLog) => void diagnostics.save((value) => settingsApi.saveDiagnostics({ ...value, artworkLog }))} />
+    </SettingRow>
+  </section>;
 }
 
 function AdvancedPanel() {
   const resetPreferences = useSettingsStore((s) => s.resetPreferences);
-  return <GlassPanel strong className="space-y-5 p-5">
-    <section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Performance</h3>{["Hardware acceleration", "Audio buffer", "Exclusive mode", "Performance overlay"].map((label) => <SettingRow key={label} title={label}>{unavailable("this build has no corresponding Tauri or audio-engine setting API.")}</SettingRow>)}</section>
-    <section className="rounded-xl bg-elevated px-4"><h3 className="pt-3 font-semibold">Developer</h3><SettingRow title="Developer mode">{unavailable("developer flags are build-time only.")}</SettingRow><SettingRow title="Log level">{unavailable("the current file loggers do not expose a configurable level.")}</SettingRow></section>
-    <section className="rounded-xl bg-elevated p-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><h3 className="font-semibold">Reset appearance and background</h3><p className="mt-1 text-xs text-fg-faint">Restores the preferences this build currently persists. Cache limits and account data are unchanged.</p></div><Button variant="ghost" onClick={() => resetPreferences()}><RotateCcw className="h-4 w-4" />Reset</Button></div></section>
-    <ArtworkDebugSection />
-    <ExportPlaybackDiagnostics />
-    <DiscordRichPresenceCard />
-  </GlassPanel>;
+  const overlay = useSettingsStore((s) => s.performanceOverlay);
+  const accelerated = useSettingsStore((s) => s.hardwareAcceleration);
+  const set = useSettingsStore((s) => s.setPreference);
+  const audio = useNativePreference(settingsApi.audio);
+  const engine = usePlayerStore((state) => state.engine);
+  const disabled = audio.loading || audio.saving || audio.value == null || engine !== "mpv";
+  const [buffer, setBuffer] = useState("");
+  const [bufferError, setBufferError] = useState("");
+  return <>
+    <section className="settings-card">
+      <h3>Performance</h3>
+      <NativeStatus {...audio} />
+      <SettingRow title="Hardware acceleration" detail="Use your graphics processor for background effects.">
+        <Switch label="Hardware acceleration" checked={accelerated} onChange={(value) => set("hardwareAcceleration", value)} />
+      </SettingRow>
+      <SettingRow title="Audio buffer" detail="Set 20–2,000 ms. Applies the next time your audio device opens.">
+        <form className="flex items-center gap-2" onSubmit={(event) => {
+          event.preventDefault();
+          const bufferMs = Number(buffer || audio.value?.bufferMs);
+          if (!Number.isInteger(bufferMs) || bufferMs < 20 || bufferMs > 2000) {
+            setBufferError("Enter a whole number between 20 and 2,000 ms.");
+            return;
+          }
+          setBufferError("");
+          void audio.save(async () => {
+            const saved = await settingsApi.saveAudio({ bufferMs });
+            setBuffer("");
+            return saved;
+          });
+        }}>
+          <input aria-label="Audio buffer (ms)" type="number" min="20" max="2000" step="1" className="app-input w-24 px-3 py-2" value={buffer || audio.value?.bufferMs || ""} onChange={(event) => setBuffer(event.target.value)} disabled={disabled} />
+          <Button type="submit" disabled={disabled || !buffer}>Apply</Button>
+        </form>
+      </SettingRow>
+      {bufferError && <p role="status" className="text-sm text-danger">{bufferError}</p>}
+      <SettingRow title="Exclusive mode" detail="Request exclusive access if supported by your output driver. Crossfade requires shared output.">
+        <Switch label="Exclusive mode" checked={audio.value?.exclusive ?? false} disabled={disabled} onChange={(exclusive) => void audio.save(() => settingsApi.saveAudio({ exclusive }))} />
+      </SettingRow>
+      <SettingRow title="Performance overlay" detail="Shows frame rate and the active audio engine.">
+        <Switch label="Performance overlay" checked={overlay} onChange={(value) => set("performanceOverlay", value)} />
+      </SettingRow>
+    </section>
+    <DiagnosticsControls />
+    <section className="settings-card">
+      <h3>Diagnostic files</h3>
+      <ArtworkDebugSection />
+      <ExportPlaybackDiagnostics />
+    </section>
+    <section className="settings-card">
+      <SettingRow title="Reset appearance and background" detail="Restore the default appearance and permanently remove saved looks.">
+        <Button variant="ghost" className="settings-danger" onClick={() => {
+          if (window.confirm("Reset your appearance and delete saved looks?")) resetPreferences();
+        }}><RotateCcw size={16} />Reset</Button>
+      </SettingRow>
+    </section>
+  </>;
+}
+
+function DownloadsPanel() {
+  const preferred = useSettingsStore((state) => state.downloadsFolder);
+  const folder = useNativePreference(downloadDir);
+  const [error, setError] = useState("");
+  async function choose() {
+    try {
+      const path = await open({ directory: true, title: "Choose your downloads folder" });
+      if (path) useSettingsStore.getState().setPreference("downloadsFolder", path);
+      setError("");
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+  return <>
+    <section className="settings-card">
+      <h3>Downloaded music</h3>
+      <p className="text-sm text-fg-dim">Downloads lists music imported from this folder. Changing folders leaves your files in place.</p>
+      <div className="settings-inset settings-actions mt-4">
+        <FolderOpen size={19} aria-hidden="true" className="text-accent" />
+        <div className="min-w-0 flex-1">
+          <p className="text-xs text-fg-faint">Current folder</p>
+          <p className="select-text">{preferred ?? folder.value ?? "System Downloads"}</p>
+        </div>
+        <Button onClick={() => void choose()}>Choose folder</Button>
+      </div>
+      {preferred && <Button className="mt-2" variant="ghost" onClick={() => useSettingsStore.getState().setPreference("downloadsFolder", null)}>Use system folder</Button>}
+      {!preferred && <NativeStatus {...folder} />}
+      {error && <p role="alert" className="text-danger">{error}</p>}
+    </section>
+    <section className="settings-card">
+      <h3>Listen offline</h3>
+      <SettingRow title="Import local music" detail="Imported music is available offline while the files stay on this device. Streaming songs aren’t saved as downloads.">
+        <ImportMusicButton />
+      </SettingRow>
+    </section>
+  </>;
 }
 
 function StoragePanel() {
-  return <div className="space-y-4"><CacheSection /><ArtworkCacheSection /></div>;
+  return <><CacheSection /><ArtworkCacheSection /></>;
 }
 
 const PANELS: Record<string, () => JSX.Element> = {
@@ -956,7 +1422,7 @@ const PANELS: Record<string, () => JSX.Element> = {
   playback: PlaybackPanel,
   library: LibraryPanel,
   storage: StoragePanel,
-  sources: () => <div className="space-y-3"><ArtworkCacheSection /></div>,
+  downloads: DownloadsPanel,
   notifications: NotificationsPanel,
   shortcuts: ShortcutsPanel,
   privacy: PrivacyPanel,
@@ -979,82 +1445,98 @@ export function SettingsView() {
       })
       .catch((e) => setError(errorMessage(e)));
   }, []);
-  useEffect(load, [load]);
+  useEffect(() => { if (activeTab === "sources") load(); }, [activeTab, load]);
 
   const Panel = PANELS[activeTab];
   const activeLabel = SETTING_TABS.find((tab) => tab.id === activeTab)?.label ?? "Settings";
-  const visibleTabs = SETTING_TABS.filter((tab) => tab.label.toLowerCase().includes(tabQuery.trim().toLowerCase()));
+  const query = tabQuery.trim().toLowerCase();
+  const visibleTabs = SETTING_TABS.filter(({ id, label, terms }) =>
+    `${label} ${id} ${terms}`.toLowerCase().includes(query)
+  );
 
   return (
-    <div className="lovable-settings settings-page">
+    <div className="settings-page">
       <h1 className="app-page-heading">Settings</h1>
       <div className="settings-layout">
         {/* Settings category navigation */}
-        <GlassPanel strong className="settings-nav">
-          <div className="flex flex-col gap-3">
-            <label className="relative block">
-              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-faint" />
-              <input
-                type="search"
-                value={tabQuery}
-                onChange={(event) => setTabQuery(event.target.value)}
-                placeholder="Search settings"
-                aria-label="Search settings"
-                className="app-input h-10 w-full pl-9 pr-3 text-sm"
-              />
-            </label>
-            <nav className="flex flex-col gap-1" aria-label="Settings">
-              {visibleTabs.map(({ id, label, icon: Icon }) => {
-                const isActive = activeTab === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setActiveTab(id)}
-                    aria-current={isActive ? "page" : undefined}
-                    className={cn(
-                      "app-button-motion flex min-h-10 items-center gap-2 rounded-control px-2.5 text-left",
-                      isActive
-                        ? "border border-white/10 bg-white/10 text-fg"
-                        : "border border-transparent text-fg-dim hover:bg-white/5 hover:text-fg",
-                    )}
-                  >
-                    <Icon className="h-4 w-4 shrink-0 opacity-70" />
-                    <span className="min-w-0 flex-1">{label}</span>
-                  </button>
-                );
-              })}
-              {visibleTabs.length === 0 && <p className="px-3 py-4 text-sm text-fg-faint">No settings found.</p>}
-            </nav>
-          </div>
-        </GlassPanel>
+        <div className="settings-nav">
+          <button type="button" className="settings-skip" onClick={() => document.getElementById("settings-heading")?.focus()}>
+            Skip to settings panel
+          </button>
+          <label className="relative block">
+            <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-faint" />
+            <input
+              type="search"
+              value={tabQuery}
+              autoComplete="off"
+              spellCheck={false}
+              onKeyDown={(event) => {
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === "Enter" && visibleTabs.length === 1) setActiveTab(visibleTabs[0].id);
+                if (event.key === "ArrowDown") {
+                  event.preventDefault();
+                  event.currentTarget.closest(".settings-nav")?.querySelector<HTMLButtonElement>("nav button")?.focus();
+                }
+              }}
+              onChange={(event) => setTabQuery(event.target.value)}
+              placeholder="Search settings"
+              aria-label="Search settings"
+              className="app-input w-full pl-9 pr-3"
+            />
+          </label>
+          <nav aria-label="Settings" onKeyDown={(event) => {
+            if (!(event.target instanceof HTMLButtonElement)) return;
+            const target = event.key === "ArrowDown" ? event.target.nextElementSibling
+              : event.key === "ArrowUp" ? event.target.previousElementSibling
+              : event.key === "Home" ? event.currentTarget.firstElementChild
+              : event.key === "End" ? event.currentTarget.lastElementChild : null;
+            if (target instanceof HTMLButtonElement) {
+              event.preventDefault();
+              target.focus();
+            }
+          }}>
+            {visibleTabs.map(({ id, label, icon: Icon }) => {
+              const isActive = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  aria-current={isActive ? "page" : undefined}
+                  className="app-button-motion"
+                >
+                  <Icon size={16} aria-hidden="true" />
+                  <span className="min-w-0 flex-1">{label}</span>
+                </button>
+              );
+            })}
+            {visibleTabs.length === 0 && <p role="status" className="px-2 py-3 text-sm text-fg-dim">No settings found.</p>}
+          </nav>
+        </div>
 
         {/* Content area */}
-        <div key={activeTab} className="settings-content">
-          {error && <p className="mb-4 text-danger">Couldn't read settings: {error}</p>}
-          {!providers && !error && activeTab === "sources" && <p className="text-fg-dim">Loading…</p>}
-          <div className="settings-panel max-w-5xl space-y-4">
-            <header>
-              <h2 className="text-2xl font-bold tracking-tight">{activeLabel}</h2>
-              {activeTab === "account" && <p className="mt-1 text-sm text-fg-dim">Your profile, sign-in and devices.</p>}
-            </header>
-            {activeTab === "sources" && providers && (
-              <>
-                <p className="mb-4 text-sm text-fg-dim">
-                  Each provider is used only as far as its own terms allow. A provider that needs credentials stays off until
-                  they are verified. Noctane stores credentials through the app’s backend.
-                </p>
+        <div key={activeTab} className="settings-content" role="region" aria-labelledby="settings-heading">
+          <div className="settings-panel">
+            <h2 id="settings-heading" tabIndex={-1} aria-live="polite">{activeLabel}</h2>
+            {activeTab === "sources" && error && <div role="status" className="settings-actions text-danger">Couldn't read sources: {error}<Button onClick={load}>Retry</Button></div>}
+            {!providers && !error && activeTab === "sources" && <p role="status" className="text-fg-dim">Loading…</p>}
+            {activeTab === "sources" && <>
+              {providers && <ul className="flex flex-col gap-3">
+                {providers.filter((p) => p.id === "youtubemusic").map((provider) => <ProviderCard key={provider.id} provider={provider} onChanged={load} />)}
+              </ul>}
+              <DiscordRichPresenceCard />
+              {providers?.some((p) => p.id !== "youtubemusic") && <>
+                <h3>Other music services</h3>
                 <ul className="flex flex-col gap-3">
-                  {providers.map((p) => (
-                    <ProviderCard key={p.id} provider={p} onChanged={load} />
+                  {providers.filter((p) => p.id !== "youtubemusic").map((provider) => (
+                    <ProviderCard key={provider.id} provider={provider} onChanged={load} />
                   ))}
                 </ul>
-                <section className="rounded-xl bg-elevated p-4">
-                  <div className="flex items-center justify-between gap-4"><div><h3 className="font-semibold">Local files</h3><p className="mt-1 text-sm text-fg-faint">Imported files are indexed in the on-device SQLite library.</p></div><Button onClick={() => navigate({ page: "library" })}>Open library</Button></div>
-                </section>
-                <section className="rounded-xl bg-elevated p-4"><h3 className="font-semibold">Source behaviour</h3><p className="mt-2 text-sm text-fg-faint">The catalog currently uses the provider availability and deduplication rules built into the Rust service. User-selected source priority and a hide-duplicates preference are not exposed by the current API.</p><p className="mt-2 text-xs text-fg-faint">Audius and Internet Archive integrations shown by the HTML prototype are not registered providers in this build.</p></section>
-              </>
-            )}
+              </>}
+              <SettingRow title="Local files" detail="Listen to music stored on your device.">
+                <Button onClick={() => navigate({ page: "library" })}>Open library</Button>
+              </SettingRow>
+            </>}
             {activeTab !== "sources" && Panel && <Panel />}
           </div>
         </div>

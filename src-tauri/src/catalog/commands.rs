@@ -254,10 +254,12 @@ pub async fn catalog_prefetch(
 #[tauri::command]
 pub async fn catalog_prefetch_yt_dlp(
     player: State<'_, Player>,
+    catalog: State<'_, Catalog>,
     video_id: String,
     request_id: Option<String>,
     source: Option<String>,
 ) -> AppResult<crate::player::PrefetchDisposition> {
+    catalog.require_enabled(ProviderId::YouTubeMusic)?;
     let request_id_log = request_id.clone().unwrap_or_else(|| "-".to_string());
     let source_log = source.clone().unwrap_or_else(|| "unknown".to_string());
     if let Some(logger) = crate::perf_logging::get() {

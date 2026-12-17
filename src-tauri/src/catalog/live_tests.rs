@@ -234,7 +234,7 @@ fn migration_purges_the_legacy_preview_cache() {
     let version: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, crate::db::SCHEMA_VERSION);
     // Credentials entered in Settings have a table of their own.
     conn.execute(
         "INSERT INTO provider_settings (key, value) VALUES ('jamendo_client_id', 'abc12345')",

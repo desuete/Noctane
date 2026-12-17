@@ -82,7 +82,7 @@ describe("Home", () => {
   it("labels the real shelf types and uses the existing playback and navigation actions", () => {
     useCatalogStore.setState({ home: feed, status: "ready" });
     render(<HomeView />);
-    expect(screen.getByRole("heading", { name: "Recommended for You" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Made for You" })).toBeVisible();
     expect(screen.getByRole("heading", { name: "Recommended albums" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Play Test Record" }));
     expect(playQueue).toHaveBeenCalledWith([fromCatalog(track)], 0);

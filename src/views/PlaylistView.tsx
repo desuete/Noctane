@@ -14,9 +14,10 @@ import { useLibraryQuery } from "@/hooks/useLibraryQuery";
 import { localQueue } from "@/playback/sources";
 import { libraryApi } from "@/services/libraryApi";
 import { useCollaborativePlaylistStore } from "@/store/collaborativePlaylistStore";
-import { navigate } from "@/store/navigationStore";
+import { AddSongs, changePlaylist, PlaylistEditor } from "@/components/library/PlaylistEditor";
+import { useTrackSort } from "@/library/trackSort";
 import { usePlayerStore } from "@/store/playerStore";
-import type { PlaylistDetail } from "@/types/music";
+import type { PlaylistDetail, Track } from "@/types/music";
 import { formatTotalDuration, pluralize } from "@/utils/format";
 import { LibraryGate } from "./LibraryGate";
 import { PlaybackActions } from "./PlaybackActions";
@@ -44,16 +45,13 @@ function PlaylistDetailPage({ playlist }: { playlist: PlaylistDetail }) {
   const isCollaborative = useCollaborativePlaylistStore((state) => state.isCollaborative(playlistId));
   const [collabOpen, setCollabOpen] = useState(false);
   const tracks = useMemo(() => playlist.entries.map((entry) => entry.track), [playlist.entries]);
-  const playable = useMemo(() => localQueue(tracks), [tracks]);
+  const { sorted, sort, toggleSort } = useTrackSort(tracks);
+  const playable = useMemo(() => localQueue(sorted), [sorted]);
   const covers = [...new Set(tracks.slice(0, 4).flatMap((track) => track.artworkPath ? [track.artworkPath] : []))];
 
-  function shufflePlaylist() {
-    const shuffled = [...playable];
-    for (let i = shuffled.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-    }
-    usePlayerStore.getState().playQueue(shuffled, 0);
+  function remove(track: Track) {
+    const entry = playlist.entries.find((item) => item.track === track);
+    if (entry) void changePlaylist(libraryApi.removeFromPlaylist(playlist.id, entry.entryId), "Removed from playlist");
   }
 
   return (
@@ -62,13 +60,14 @@ function PlaylistDetailPage({ playlist }: { playlist: PlaylistDetail }) {
         kind="playlist"
         title={playlist.name}
         path={playlist.artworkPath ?? covers[0]}
-        cover={!playlist.artworkPath && covers.length > 1 ? (
+        cover={covers.length > 1 ? (
           <div className="music-detail-cover playlist-collage" data-covers={covers.length}>
             {covers.map((path) => <Artwork key={path} kind="track" path={path} className="playlist-collage-tile" />)}
           </div>
         ) : undefined}
         metadata={(
           <>
+            {playlist.description && <p className="w-full">{playlist.description}</p>}
             <span>{pluralize(playlist.trackCount, "song")}</span>
             {playlist.durationMs > 0 && <span>{formatTotalDuration(playlist.durationMs)}</span>}
             {isCollaborative && <span>Collaborative</span>}
@@ -76,7 +75,9 @@ function PlaylistDetailPage({ playlist }: { playlist: PlaylistDetail }) {
         )}
         actions={(
           <>
-            <PlaybackActions tracks={playable} onShuffle={shufflePlaylist} emptyReason="No playable tracks in this playlist" />
+            <PlaybackActions tracks={playable} emptyReason="No playable tracks in this playlist" />
+            <AddSongs playlist={playlist} />
+            <PlaylistEditor playlist={playlist} />
             <ShareButton kind="playlist" id={playlistId} title={playlist.name} sub={pluralize(playlist.trackCount, "song")} artworkUrl={playlist.artworkPath ?? covers[0]} />
             {isCollaborative && (
               <Button onClick={() => setCollabOpen(true)}><Users size={16} aria-hidden="true" /> Collaboration details</Button>
@@ -86,9 +87,9 @@ function PlaylistDetailPage({ playlist }: { playlist: PlaylistDetail }) {
       />
       <MusicSection title="Tracklist" className="collection-section">
         {tracks.length > 0 ? (
-          <TrackList tracks={tracks} columns={PLAYLIST_COLUMNS} numbering="position" rowHeight={56} presentation="music" />
+          <TrackList tracks={sorted} sort={sort} onSort={toggleSort} onRemove={remove} columns={PLAYLIST_COLUMNS} numbering="position" rowHeight={56} presentation="music" />
         ) : (
-          <EmptyState icon={ListMusic} title="This playlist is empty" description="Playlist editing is unavailable in this build." action={<Button onClick={() => navigate({ page: "home" })}>Browse music</Button>} />
+          <EmptyState icon={ListMusic} title="This playlist is empty" description="Choose Add songs to pick music from your library." />
         )}
       </MusicSection>
       {collabOpen && <CollaborativePlaylistModal open onClose={() => setCollabOpen(false)} playlistName={playlist.name} />}

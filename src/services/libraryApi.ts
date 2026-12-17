@@ -31,6 +31,15 @@ export const libraryApi = {
   getAlbumsByArtist: (artistId: number) => invoke<Album[]>("get_albums_by_artist", { artistId }),
   getAlbum: (albumId: number) => invoke<Album>("get_album", { albumId }),
 
+  getTrackLyrics: (trackId: number) => invoke<string | null>("get_track_lyrics", { trackId }),
+  setLiked: (trackId: number, liked: boolean) => invoke<void>("set_liked", { trackId, liked }),
+  savePlaylist: (id: number | null, name: string, description: string) =>
+    invoke<number>("save_playlist", { id, name, description }),
+  addToPlaylist: (playlistId: number, trackId: number) =>
+    invoke<void>("edit_playlist_tracks", { playlistId, trackId }),
+  removeFromPlaylist: (playlistId: number, entryId: number) =>
+    invoke<void>("edit_playlist_tracks", { playlistId, entryId }),
+
   getPlaylists: () => invoke<Playlist[]>("get_playlists"),
   getPlaylist: (playlistId: number) => invoke<PlaylistDetail>("get_playlist", { playlistId }),
 

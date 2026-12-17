@@ -83,7 +83,7 @@ describe("ArtworkCacheSection", () => {
     });
 
     expect(mockedArtworkCacheApi.getStatus).toHaveBeenCalledTimes(1);
-    expect(getByText(/1 GB used/)).toBeInTheDocument();
+    expect(getByText(/1 GB ready/)).toBeInTheDocument();
   });
 
   it("displays loading state while fetching status", async () => {

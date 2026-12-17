@@ -16,17 +16,6 @@ describe("supabaseApi contract", () => {
     invokeMock.mockReset();
   });
 
-  it("setConfig invokes supabase_set_config with { url, anon_key }", async () => {
-    invokeMock.mockResolvedValue(undefined);
-
-    await supabaseApi.setConfig("https://example.supabase.co", "test-anon-key");
-
-    expect(invokeMock).toHaveBeenCalledWith("supabase_set_config", {
-      url: "https://example.supabase.co",
-      anon_key: "test-anon-key",
-    });
-  });
-
   it("signUp invokes supabase_sign_up with { email, password }", async () => {
     const result: SupabaseAuthResult = {
       connected: true,

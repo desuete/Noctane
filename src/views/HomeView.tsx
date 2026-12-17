@@ -1,12 +1,13 @@
-import { useEffect, useId, useMemo, type ReactNode } from "react";
-import { ChevronRight, CloudOff, Compass, Pause, Play } from "lucide-react";
-import { AlbumCard, ArtistCard } from "@/components/library/Cards";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronLeft, ChevronRight, CloudOff, Compass, Pause, Play } from "lucide-react";
+import { AlbumCard, ArtistCard, PlaylistCard } from "@/components/library/Cards";
 import { CatalogAlbumCard, CatalogArtistCard, CatalogTrackCard } from "@/components/catalog/CatalogCards";
 import { Artwork } from "@/components/ui/Artwork";
 import { Button } from "@/components/ui/Button";
 import { EntityLink } from "@/components/library/EntityLink";
 import { currentTrack, usePlayerStore } from "@/store/playerStore";
 import { useCatalogStore } from "@/store/catalogStore";
+import { useAuthStore } from "@/store/authStore";
 import { useLibraryStore } from "@/store/libraryStore";
 import { navigate, type Route } from "@/store/navigationStore";
 import { useScopeStore, type Scope } from "@/store/scopeStore";
@@ -30,22 +31,50 @@ type ShelfPage = (typeof CATALOG_DESTINATIONS)[HomeItem["kind"]]["page"];
 type ShelfAction = { label: string; scope: Scope; page: ShelfPage };
 type CatalogShelf = { title: string; action?: ShelfAction; items: Map<string, HomeItem> };
 
-function HomeShelf({ title, action, children, recommended }: { title: string; action?: ShelfAction; children: ReactNode; recommended?: boolean }) {
+function HomeShelf({ title, action, children, recommended, startKey }: { startKey?: string; title: string; action?: ShelfAction; children: ReactNode; recommended?: boolean }) {
   const headingId = useId();
+  const shelf = useRef<HTMLUListElement>(null);
+  useEffect(() => {
+    if (startKey && shelf.current) shelf.current.scrollLeft = 0;
+  }, [startKey]);
+  const [edges, setEdges] = useState({ start: true, end: true });
+  useEffect(() => {
+    const list = shelf.current!;
+    const sync = () => {
+      const start = list.scrollLeft <= 1;
+      const end = list.scrollLeft + list.clientWidth >= list.scrollWidth - 1;
+      setEdges((old) => old.start === start && old.end === end ? old : { start, end });
+    };
+    sync();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(sync) : null;
+    observer?.observe(list);
+    list.addEventListener("scroll", sync);
+    return () => { observer?.disconnect(); list.removeEventListener("scroll", sync); };
+  }, [children]);
+  function scroll(direction: number) {
+    const list = shelf.current!;
+    list.scrollBy({ left: list.clientWidth * direction });
+  }
   return (
     <section className="home-music-shelf" data-recommended={recommended || undefined} aria-labelledby={headingId}>
       <div className="home-shelf-heading">
         <h2 id={headingId}>{title}</h2>
+        {(!edges.start || !edges.end) && (
+          <div className="home-shelf-controls">
+            <button type="button" className="topbar-arrow" disabled={edges.start} aria-label={`Previous in ${title}`} onClick={() => scroll(-1)}><ChevronLeft size={17} /></button>
+            <button type="button" className="topbar-arrow" disabled={edges.end} aria-label={`Next in ${title}`} onClick={() => scroll(1)}><ChevronRight size={17} /></button>
+          </div>
+        )}
         {action && (
           <Button variant="ghost" className="home-shelf-link" aria-label={action.label} title={action.label} onClick={() => {
             useScopeStore.getState().setScope(action.scope);
             navigate({ page: action.page });
           }}>
-            <ChevronRight size={18} aria-hidden="true" />
+            See all
           </Button>
         )}
       </div>
-      <ul className="home-shelf-items">{children}</ul>
+      <ul ref={shelf} className="home-shelf-items">{children}</ul>
     </section>
   );
 }
@@ -81,7 +110,7 @@ function catalogShelves(sections: HomeSection[]) {
 function CatalogShelfView({ shelf, recommended }: { shelf: CatalogShelf; recommended?: boolean }) {
   const items = Array.from(shelf.items);
   return (
-    <HomeShelf title={recommended ? "Recommended for You" : shelf.title} action={shelf.action} recommended={recommended}>
+    <HomeShelf title={recommended ? "Made for You" : shelf.title} action={shelf.action} recommended={recommended}>
       {items.map(([key, item]) => (
         <li key={key}>
           {item.kind === "track" ? <CatalogTrackCard track={item.data} presentation={recommended ? "home-recommendation" : undefined} />
@@ -100,6 +129,10 @@ function HomeHero({ featuredSong, fallback }: { featuredSong?: CatalogTrack; fal
   const prefetch = useYtDlpPrefetch(!track && featuredSong?.provider === "youtubemusic" ? featuredSong.providerId : null);
 
   const localIndex = tracks.findIndex((item) => item.filePath);
+  const localTrack = tracks[localIndex];
+  const featured = track ?? featuredSong ?? localTrack;
+  const coverSrc = track?.artworkSrc ?? (!track ? featuredSong?.artworkUrl : undefined);
+  const coverPath = !track && !featuredSong ? localTrack?.artworkPath : undefined;
 
   function listen() {
     if (track) {
@@ -115,23 +148,24 @@ function HomeHero({ featuredSong, fallback }: { featuredSong?: CatalogTrack; fal
   }
 
   return (
-    <header className="home-hero">
-      <div className="home-hero-copy">
-        <p className="home-hero-label">The Noctane Edit</p>
-        <h1>Sound after<br /><em>sunset.</em></h1>
-        <p>A different frequency for the evening.</p>
-        <div className="home-hero-actions">
+    <section className="home-listening" aria-label={track ? "Continue listening" : "Featured music"}>
+      <Artwork src={coverSrc} path={coverPath} kind="track" className="home-listening-cover" />
+      <div className="home-listening-copy">
+        <p className="home-listening-label">{track ? "Continue listening" : featured ? "Featured track" : "Your music"}</p>
+        <h2 title={featured?.title}>{featured?.title ?? "Start listening"}</h2>
+        <p>{featured?.artistName || (featured ? UNKNOWN_ARTIST : "Browse the catalog or import music from your device.")}</p>
+      </div>
+      <div className="home-listening-actions">
           <Button className="home-listen" variant="primary" onClick={listen}
-            title={track?.title ?? featuredSong?.title}
+            title={featured?.title}
             onPointerEnter={(event) => prefetch.hover(event.pointerType)} onPointerLeave={prefetch.leave}
             onFocus={(event) => prefetch.focus(event.currentTarget)} onBlur={prefetch.blur}>
             {track && playing ? <Pause size={17} fill="currentColor" aria-hidden="true" /> : <Play size={17} fill="currentColor" aria-hidden="true" />}
             {track && playing ? "Pause" : track || featuredSong || localIndex >= 0 ? "Listen Now" : "Open Library"}
           </Button>
           <Button variant="ghost" className="home-browse" onClick={() => navigate(fallback ?? { page: "search" })}><Compass size={18} aria-hidden="true" /> Browse</Button>
-        </div>
       </div>
-    </header>
+    </section>
   );
 }
 
@@ -212,6 +246,10 @@ export function HomeView({ recent = [] }: { recent?: PlayerTrack[] }) {
   const loadHome = useCatalogStore((state) => state.loadHome);
   const recentAlbums = useRecentAlbums();
   const artists = useLibraryStore((state) => state.artists);
+  const playlists = useLibraryStore((state) => state.playlists);
+  const firstName = useAuthStore((state) => state.user?.name?.trim().split(/\s+/)[0]);
+  const hour = new Date().getHours();
+  const greeting = hour < 5 ? "Good night" : hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
   const shelves = useMemo(() => Array.from(catalogShelves(home?.sections ?? [])), [home]);
   const recommended = shelves.find(([, shelf]) => shelf.action?.page === "songs") ?? shelves[0];
   const featuredSong = shelves.flatMap(([, shelf]) => Array.from(shelf.items.values()))
@@ -232,7 +270,8 @@ export function HomeView({ recent = [] }: { recent?: PlayerTrack[] }) {
   const loading = !home && (status === "idle" || status === "loading");
   const failed = status === "error" || !!error;
   const providerNames = unavailable.map(({ provider }) => PROVIDER_NAMES[provider]).join(", ");
-  const message = (failed || stale) && hasOnline
+  const providerDisabled = error?.includes("is turned off in Settings");
+  const message = providerDisabled ? "YouTube Music is turned off in Settings." : (failed || stale) && hasOnline
     ? "Showing saved catalog results. The latest music catalog could not be loaded."
     : failed || stale
       ? "The music catalog could not be reached. Check your connection and try again."
@@ -244,14 +283,14 @@ export function HomeView({ recent = [] }: { recent?: PlayerTrack[] }) {
 
   return (
     <div className="home-page">
-      <HomeHero featuredSong={featuredSong?.kind === "track" ? featuredSong.data : undefined}
-        fallback={featuredAlbum} />
+      <h1 className="home-greeting">{greeting}{firstName ? `, ${firstName}` : ""}</h1>
       {recent.length > 0 && (
-        <HomeShelf title="Recently Played">
+        <HomeShelf title="Recently Played" startKey={recent[0].id}>
           {recent.map((track, index) => <li key={track.id}><RecentCard track={track} tracks={recent} index={index} /></li>)}
         </HomeShelf>
       )}
       {recommended && <CatalogShelfView shelf={recommended[1]} recommended />}
+      <HomeHero featuredSong={featuredSong?.kind === "track" ? featuredSong.data : undefined} fallback={featuredAlbum} />
       {message && (
         <div className="home-catalog-notice">
           <CloudOff size={19} aria-hidden="true" />
@@ -261,6 +300,11 @@ export function HomeView({ recent = [] }: { recent?: PlayerTrack[] }) {
         </div>
       )}
       {shelves.map(([key, shelf]) => key !== recommended?.[0] && <CatalogShelfView key={key} shelf={shelf} />)}
+      {playlists.length > 0 && (
+        <HomeShelf title="Your Playlists">
+          {playlists.slice(0, LIBRARY_SHELF_LIMIT).map((playlist) => <li key={playlist.id}><PlaylistCard playlist={playlist} /></li>)}
+        </HomeShelf>
+      )}
       <LibraryShelves albums={recentAlbums} artists={artists} />
       {loading && <CatalogLoading />}
     </div>

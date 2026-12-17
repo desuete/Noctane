@@ -20,21 +20,36 @@ pub enum DiscordConnectionStatus {
 /// key "discord.settings". client_id is intentionally absent -- it is the
 /// build-time constant above.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct DiscordSettings {
     pub enabled: bool,
+    #[serde(alias = "show_title")]
     pub show_title: bool,
+    #[serde(alias = "show_artist")]
     pub show_artist: bool,
+    #[serde(alias = "show_album")]
     pub show_album: bool,
+    #[serde(alias = "show_artwork")]
     pub show_artwork: bool,
+    #[serde(alias = "show_noctane_logo")]
     pub show_noctane_logo: bool,
+    #[serde(alias = "show_timestamps")]
     pub show_timestamps: bool,
+    #[serde(alias = "show_status")]
     pub show_status: bool,
+    #[serde(alias = "custom_details")]
     pub custom_details: String,
+    #[serde(alias = "custom_state")]
     pub custom_state: String,
+    #[serde(alias = "display_mode")]
     pub display_mode: String,
+    #[serde(alias = "hide_local_files")]
     pub hide_local_files: bool,
+    #[serde(alias = "hide_youtube_music")]
     pub hide_youtube_music: bool,
+    #[serde(alias = "use_album_artwork")]
     pub use_album_artwork: bool,
+    #[serde(alias = "use_noctane_branding")]
     pub use_noctane_branding: bool,
 }
 
@@ -60,6 +75,28 @@ impl Default for DiscordSettings {
     }
 }
 
+impl DiscordSettings {
+    pub fn validate(&self) -> crate::error::AppResult<()> {
+        if !matches!(
+            self.display_mode.as_str(),
+            "current_track" | "custom_text" | "minimal" | "disabled"
+        ) {
+            return Err(crate::error::AppError::Provider(
+                "Select a valid Discord display mode.".into(),
+            ));
+        }
+        if [&self.custom_details, &self.custom_state]
+            .into_iter()
+            .any(|value| value.chars().count() > 128 || value.chars().any(char::is_control))
+        {
+            return Err(crate::error::AppError::Provider(
+                "Discord custom text must be 128 characters or fewer.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Discord client state, managed as Tauri state.
 pub struct DiscordManager {
     pub client: tokio::sync::Mutex<Option<client::DiscordClient>>,
@@ -68,43 +105,74 @@ pub struct DiscordManager {
 }
 
 impl DiscordManager {
-    pub fn new() -> Self {
+    pub fn new(settings: DiscordSettings) -> Self {
         DiscordManager {
             client: tokio::sync::Mutex::new(None),
-            settings: tokio::sync::RwLock::new(DiscordSettings::default()),
+            settings: tokio::sync::RwLock::new(settings),
             status: tokio::sync::RwLock::new(DiscordConnectionStatus::Disconnected),
         }
     }
 
-    /// Attempt one IPC connection; updates `status`.
     pub async fn try_connect(&self) {
-        let result = self.connect_once().await;
-        let mut status = self.status.write().await;
-        match result {
-            Ok(()) => *status = DiscordConnectionStatus::Connected,
-            Err(e) if e.contains("not running") => {
-                *status = DiscordConnectionStatus::DiscordNotRunning
-            }
-            _ => *status = DiscordConnectionStatus::ConnectionFailed,
+        let settings = self.settings.read().await;
+        if !settings.enabled || settings.display_mode == "disabled" {
+            return;
         }
+        let mut client = self.client.lock().await;
+        let _ = self.ensure_connection(&mut client).await;
     }
 
-    async fn connect_once(&self) -> Result<(), String> {
-        let settings = self.settings.read().await;
-        if !settings.enabled {
-            return Ok(());
-        }
-        drop(settings);
+    async fn ensure_connection(
+        &self,
+        slot: &mut Option<client::DiscordClient>,
+    ) -> Result<(), String> {
+        let client = slot.get_or_insert_with(client::DiscordClient::new);
+        let result = if client.is_connected() {
+            Ok(())
+        } else {
+            client.connect(DISCORD_CLIENT_ID).await
+        };
+        *self.status.write().await = match &result {
+            Ok(()) => DiscordConnectionStatus::Connected,
+            Err(error) if error.contains("not running") => {
+                DiscordConnectionStatus::DiscordNotRunning
+            }
+            Err(_) => DiscordConnectionStatus::ConnectionFailed,
+        };
+        result
+    }
 
-        let mut client = self.client.lock().await;
-        if client.as_ref().map(|c| c.is_connected()).unwrap_or(false) {
+    pub async fn send(&self, activity: serde_json::Value) -> Result<(), String> {
+        let settings = self.settings.read().await;
+        if !settings.enabled || settings.display_mode == "disabled" {
             return Ok(());
         }
-        if client.is_none() {
-            *client = Some(client::DiscordClient::new());
+        let mut slot = self.client.lock().await;
+        self.ensure_connection(&mut slot).await?;
+        let client = slot.as_mut().unwrap();
+        let result = client.update_activity(&activity).await;
+        if !client.is_connected() {
+            *self.status.write().await = DiscordConnectionStatus::Disconnected;
         }
-        let client = client.as_mut().ok_or("no client")?;
-        client.connect(DISCORD_CLIENT_ID).await
+        result
+    }
+
+    pub async fn clear(&self, keep_connection: bool) -> Result<(), String> {
+        let mut slot = self.client.lock().await;
+        let result = if let Some(client) = slot.as_mut() {
+            client.clear().await
+        } else {
+            Ok(())
+        };
+        if !keep_connection {
+            *slot = None;
+        }
+        if (!keep_connection || result.is_err())
+            && slot.as_ref().is_none_or(|client| !client.is_connected())
+        {
+            *self.status.write().await = DiscordConnectionStatus::Disconnected;
+        }
+        result
     }
 }
 
@@ -121,11 +189,6 @@ pub async fn auto_connect_task(handle: tauri::AppHandle) {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         }
     }
-}
-
-/// Get detailed Discord connection status.
-pub async fn discord_status(manager: &DiscordManager) -> DiscordConnectionStatus {
-    manager.status.read().await.clone()
 }
 
 mod client;
