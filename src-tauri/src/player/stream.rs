@@ -181,6 +181,8 @@ pub(super) enum Failure {
     Format,
     Unavailable,
     Restricted,
+    Verification,
+    RateLimited,
     Ipc,
     Timeout,
     Load,
@@ -207,14 +209,24 @@ impl Failure {
                 return Some(Self::Http(code));
             }
         }
-        if text.contains("confirm you")
+        if text.contains("rate-limited by youtube") {
+            Some(Self::RateLimited)
+        } else if text.contains("not a bot") || text.contains("captcha challenge") {
+            Some(Self::Verification)
+        } else if text.contains("confirm your age")
+            || text.contains("sign in to")
+            || text.contains("please sign in")
+            || text.contains("age-restricted")
             || text.contains("private video")
             || text.contains("members-only")
-            || text.contains("sign in to")
             || text.contains("not available in your country")
             || text.contains("not made this video available in your country")
         {
             Some(Self::Restricted)
+        } else if text.contains("not available on this app")
+            || text.contains("not available on this client")
+        {
+            Some(Self::Extraction)
         } else if text.contains("video unavailable")
             || text.contains("video is unavailable")
             || text.contains("video has been removed")
@@ -285,6 +297,8 @@ impl Failure {
             Self::Format => "format",
             Self::Unavailable => "unavailable",
             Self::Restricted => "restricted",
+            Self::Verification => "verification",
+            Self::RateLimited => "rate_limited",
             Self::Ipc => "ipc",
             Self::Timeout => "timeout",
             Self::Load => "load",
@@ -317,7 +331,9 @@ impl fmt::Display for Failure {
             Self::Decode => "mpv couldn't decode this track's audio.",
             Self::Format => "No supported audio format was available for this track.",
             Self::Unavailable => "This track is unavailable on YouTube.",
-            Self::Restricted => "YouTube restricted access to this track.",
+            Self::Restricted => "YouTube limits this track by account, age or region.",
+            Self::Verification => "Network error: YouTube requires human verification for this session. Try again later.",
+            Self::RateLimited => "Network error: YouTube is rate-limiting this session. Try again later.",
             Self::Ipc => "Communication with the audio engine failed. Try playing the track again.",
             Self::Timeout => "Network error: the audio took too long to start.",
             Self::Load => "mpv couldn't open the audio stream.",
@@ -495,7 +511,21 @@ mod tests {
             ("ERROR: This video is unavailable", Failure::Unavailable),
             (
                 "ERROR: Sign in to confirm you’re not a bot",
+                Failure::Verification,
+            ),
+            ("Sign in to confirm your age", Failure::Restricted),
+            ("Private video", Failure::Restricted),
+            (
+                "The uploader has not made this video available in your country",
                 Failure::Restricted,
+            ),
+            (
+                "The current session has been rate-limited by YouTube",
+                Failure::RateLimited,
+            ),
+            (
+                "This video is not available on this app",
+                Failure::Extraction,
             ),
         ] {
             assert_eq!(Failure::from_diagnostic(text), Some(failure));

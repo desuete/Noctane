@@ -8,6 +8,7 @@ import { toast } from "@/services/toast";
 import { useLibraryStore } from "@/store/libraryStore";
 import { navigate } from "@/store/navigationStore";
 import type { Playlist } from "@/types/music";
+import { formatTrackArtists } from "@/utils/trackArtists";
 
 export function PlaylistEditor({ playlist }: { playlist?: Playlist }) {
   const [open, setOpen] = useState(false);
@@ -79,7 +80,7 @@ export function AddSongs({ playlist }: { playlist: Playlist }) {
         <div className="playlist-picker">
           {results.map((track) => <Button key={track.id} variant="ghost" onClick={() => void add(track.id)}>
             <span className="truncate">{track.title}</span>
-            <span className="truncate text-fg-faint">{track.artistName}</span>
+            <span className="truncate text-fg-faint">{formatTrackArtists(track)}</span>
             {added.includes(track.id) ? <Check aria-label="Added" size={16} className="ml-auto shrink-0 text-accent" /> :
               <Plus size={16} className="ml-auto shrink-0" />}
           </Button>)}

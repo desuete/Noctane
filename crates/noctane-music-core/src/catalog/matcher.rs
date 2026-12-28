@@ -63,6 +63,8 @@ mod tests {
             license_url: None,
             isrc: isrc.map(str::to_string),
             musicbrainz_id: None,
+            genre: None,
+            bpm: None,
             playback: if full {
                 Playback::full()
             } else {

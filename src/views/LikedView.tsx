@@ -42,7 +42,7 @@ function LikedContent() {
           title="Liked Songs"
           cover={<div className="music-detail-cover liked-cover" aria-hidden="true"><Heart /></div>}
           metadata={<span>{pluralize(count, "song")}</span>}
-          actions={<PlaybackActions tracks={online ? filtered : playerTracks} emptyReason="No liked songs to play" />}
+          actions={<PlaybackActions context={{ kind: "playlist", title: "Liked Songs", route: { page: "liked" } }} tracks={online ? filtered : playerTracks} emptyReason="No liked songs to play" />}
         />
         {!!catalog.length && !!liked.length && <div className="music-tabs" role="group" aria-label="Liked music source">
           <button type="button" aria-pressed={!online} onClick={() => setSource("local")}>Local files</button>

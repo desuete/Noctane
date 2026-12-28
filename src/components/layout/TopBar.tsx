@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Bell, Search } from "lucide-react";
+import { ArrowLeft, ArrowRight, Bell, Ellipsis, Settings } from "lucide-react";
 import { navigate, useNavigationStore, useRoute, type Route } from "@/store/navigationStore";
 import { useScopeStore } from "@/store/scopeStore";
 import { TitleBar } from "./TitleBar";
@@ -52,36 +52,36 @@ function NavArrow({
   );
 }
 
-export function TopBar({ onCloseNowPlaying }: { onCloseNowPlaying?: () => void }) {
+export function TopBar() {
   const route = useRoute();
   const canGoBack = useNavigationStore((s) => s.index > 0);
   const canGoForward = useNavigationStore((s) => s.index < s.history.length - 1);
   const { back, forward } = useNavigationStore.getState();
-  const scoped = !onCloseNowPlaying && SCOPED_PAGES.includes(route.page);
+  const scoped = SCOPED_PAGES.includes(route.page);
 
   return (
     <div className="app-topbar">
       <div className="flex gap-1" role="group" aria-label="Navigation history">
-        <NavArrow label="Back" disabled={!canGoBack && !onCloseNowPlaying} onClick={onCloseNowPlaying ?? back}>
+        <NavArrow label="Back" disabled={!canGoBack} onClick={back}>
           <ArrowLeft size={20} aria-hidden="true" />
         </NavArrow>
-        <NavArrow label="Forward" disabled={!canGoForward} onClick={() => { onCloseNowPlaying?.(); forward(); }}>
+        <NavArrow label="Forward" disabled={!canGoForward} onClick={forward}>
           <ArrowRight size={20} aria-hidden="true" />
         </NavArrow>
       </div>
 
       {scoped && <ScopeTabs />}
       <div className="topbar-drag" data-tauri-drag-region />
-      <button type="button" className="topbar-jump" aria-label="Search music or jump to a page" onClick={openCommandPalette}>
-        <Search size={16} aria-hidden="true" />
-        <span>Jump to…</span>
-        <kbd aria-hidden="true">Ctrl K</kbd>
+      <button type="button" className="topbar-arrow" aria-label="Open settings" title="Settings"
+        aria-current={route.page === "settings" ? "page" : undefined} onClick={() => navigate({ page: "settings" })}>
+        <Settings size={22} aria-hidden="true" />
       </button>
-      <button type="button" className="topbar-arrow topbar-inbox" aria-label="Notifications and inbox" title="Inbox" onClick={() => {
-        onCloseNowPlaying?.();
-        navigate({ page: "inbox" });
-      }}>
+      <button type="button" className="topbar-arrow topbar-inbox" aria-label="Notifications and inbox" title="Inbox"
+        aria-current={route.page === "inbox" ? "page" : undefined} onClick={() => navigate({ page: "inbox" })}>
         <Bell size={21} aria-hidden="true" />
+      </button>
+      <button type="button" className="topbar-arrow" aria-label="Search music or jump to a page" title="Jump to… (Ctrl K)" onClick={openCommandPalette}>
+        <Ellipsis size={24} aria-hidden="true" />
       </button>
       <TitleBar inline />
     </div>

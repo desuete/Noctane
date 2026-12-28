@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
+import { assetUrl } from "@/utils/assets";
 import { Artwork } from "./Artwork";
+import { usePageArtwork } from "./ArtworkWorkspace";
 
 const DETAIL_LABELS = { artist: "Artist", album: "Album", playlist: "Playlist", liked: null };
 
@@ -13,6 +15,7 @@ export function MusicDetailHeader({ kind, title, src, path, cover, metadata, act
   actions?: ReactNode;
   notes?: ReactNode;
 }) {
+  usePageArtwork(path ? assetUrl(path) : src);
   return (
     <header className="music-detail" data-kind={kind}>
       {cover ?? <Artwork kind={kind === "liked" ? "playlist" : kind} src={src} path={path} className="music-detail-cover" />}

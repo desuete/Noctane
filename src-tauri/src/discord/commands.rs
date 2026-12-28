@@ -24,20 +24,9 @@ pub async fn discord_set_settings(
     settings: DiscordSettings,
 ) -> AppResult<()> {
     settings.validate()?;
-    {
-        let mut current = manager.settings.write().await;
-        crate::settings::write(&db, SETTINGS_KEY, &settings)?;
-        *current = settings.clone();
-    }
-    if !settings.enabled || settings.display_mode == "disabled" {
-        return manager.clear(settings.enabled).await.map_err(|error| {
-            AppError::Provider(format!(
-                "Discord settings saved. Could not clear presence: {error}"
-            ))
-        });
-    }
-    // A missing Discord desktop process is reported by the status command.
-    manager.try_connect().await;
+    let mut session = manager.0.lock().await;
+    crate::settings::write(&db, SETTINGS_KEY, &settings)?;
+    session.set_enabled(settings.active()).await;
     Ok(())
 }
 
@@ -46,25 +35,59 @@ pub async fn discord_update_presence(
     manager: State<'_, DiscordManager>,
     activity: Option<serde_json::Value>,
 ) -> AppResult<()> {
-    let Some(activity) = activity else {
-        return discord_clear_presence(manager).await;
-    };
-    manager.send(activity).await.map_err(AppError::Provider)
+    manager
+        .0
+        .lock()
+        .await
+        .update(activity)
+        .await
+        .map_err(AppError::Provider)
 }
 
 #[tauri::command]
 pub async fn discord_clear_presence(manager: State<'_, DiscordManager>) -> AppResult<()> {
-    manager.clear(true).await.map_err(AppError::Provider)
+    discord_update_presence(manager, None).await
 }
 
 #[tauri::command]
 pub async fn discord_is_connected(manager: State<'_, DiscordManager>) -> AppResult<bool> {
-    Ok(*manager.status.read().await == DiscordConnectionStatus::Connected)
+    Ok(manager.0.lock().await.status == DiscordConnectionStatus::Connected)
 }
 
 #[tauri::command]
 pub async fn discord_status(
     manager: State<'_, DiscordManager>,
 ) -> AppResult<DiscordConnectionStatus> {
-    Ok(manager.status.read().await.clone())
+    Ok(manager.0.lock().await.status.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_and_upgrade_without_losing_privacy() {
+        let db = Db::new(crate::db::open(std::path::Path::new(":memory:")).unwrap());
+        crate::settings::write(
+            &db,
+            SETTINGS_KEY,
+            &serde_json::json!({
+                "enabled":true, "hide_local_files":true, "showTimestamps":false
+            }),
+        )
+        .unwrap();
+        let mut settings = load_settings(&db).unwrap();
+        assert!(settings.enabled && settings.hide_local_files && !settings.show_timestamps);
+        assert!(settings.show_when_paused && settings.show_artist_badge);
+        settings.status_line = "album".into();
+        settings.show_artist_badge = false;
+        settings.show_when_paused = false;
+        settings.listen_button = true;
+        settings.download_button = true;
+        settings.validate().unwrap();
+        crate::settings::write(&db, SETTINGS_KEY, &settings).unwrap();
+        assert_eq!(load_settings(&db).unwrap(), settings);
+        settings.status_line = "not-a-field".into();
+        assert!(settings.validate().is_err());
+    }
 }

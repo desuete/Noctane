@@ -9,8 +9,8 @@
 .collection-chrome {
   display: grid;
   flex: none;
-  gap: var(--space-4);
-  padding: var(--space-6) var(--workspace-gutter) 0;
+  gap: var(--space-5);
+  padding: var(--page-inset) var(--workspace-gutter) 0;
 }
 .collection-heading {
   display: flex;
@@ -20,39 +20,50 @@
   flex-wrap: wrap;
   gap: var(--space-3);
 }
-.collection-heading h1 {
-  color: var(--color-fg);
-  font: 740 var(--text-display)/1.12 var(--font-display);
-  letter-spacing: -.025em;
+.collection-count {
+  margin-right: auto;
+  padding: 5px 10px;
+  border-radius: var(--radius-control);
+  background: var(--control-fill);
+  color: var(--color-fg-dim);
+  font-size: var(--text-metadata);
+  font-variant-numeric: tabular-nums;
 }
-.collection-count { color: var(--color-fg-dim); font-size: var(--text-metadata); font-variant-numeric: tabular-nums; }
+.collection-layout {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-media);
+  background: var(--panel-fill);
+}
 .collection-layout button {
-  display: grid; place-items: center; min-height: 36px; border-radius: var(--radius-control);
+  display: grid; place-items: center; width: 40px; min-height: 36px; border-radius: var(--radius-control);
   color: var(--color-fg-dim); transition: background-color var(--motion-feedback), color var(--motion-feedback);
 }
 .collection-layout button:hover { color: var(--color-fg); background: var(--color-hover); }
-.collection-layout button[aria-pressed="true"] { color: var(--color-accent); background: var(--selected-gradient); }
-.collection-toolbar select { padding: 8px 12px; }
+.collection-toolbar select { min-height: 44px; padding-left: var(--space-4); }
+.collection-toolbar select:hover, .collection-filter:hover { border-color: var(--color-fg-faint); }
 .collection-toolbar .collection-filter { margin-right: auto; }
 .collection-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .collection-filter {
   display: flex;
   width: min(100%, 22rem);
   min-width: 0;
-  min-height: 42px;
+  min-height: 44px;
   align-items: center;
   gap: var(--space-2);
-  padding-inline: var(--space-3);
+  padding-inline: var(--space-4);
   border: 1px solid var(--color-control);
   border-radius: var(--radius-control);
-  background: var(--color-surface);
+  background: var(--panel-fill);
   color: var(--color-fg-dim);
+  transition: background-color var(--motion-feedback), border-color var(--motion-feedback);
 }
 .collection-filter svg { flex: none; }
 .collection-filter input { min-width: 0; min-height: 40px; flex: 1; outline: none; color: var(--color-fg); font-size: .875rem; }
-.collection-filter:focus-within { outline: 2px solid var(--color-focus); outline-offset: 2px; }
-.collection-layout { display: flex; flex: none; gap: var(--space-1); }
-.collection-layout button { width: 40px; }
+.collection-filter:focus-within { color: var(--color-accent); background: var(--color-surface); outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .collection-page-scroll { padding-top: var(--space-5); }
 .collection-grid { grid-template-columns: repeat(auto-fill, minmax(min(166px, 100%), 1fr)); }
 .collection-artist-grid .media-card-cover { border-radius: 50%; }
@@ -63,10 +74,13 @@
 .collection-album-list .media-card, .collection-playlists .media-card {
   position: relative;
   border-radius: var(--radius-media);
+  border: 1px solid var(--glass-border);
+  background: var(--panel-fill);
   content-visibility: visible;
 }
 .collection-album-list .media-card-action, .collection-playlists .media-card-action {
   display: grid;
+  border-radius: inherit;
   min-height: 82px;
   grid-template-columns: 56px minmax(0, 1fr);
   align-items: center;
@@ -98,9 +112,9 @@
 .liked-cover {
   display: grid;
   place-items: center;
-  border-radius: var(--radius-panel);
-  background: var(--color-action);
+  background: linear-gradient(145deg, var(--color-accent-strong), var(--color-action) 58%, var(--color-action-pressed));
   color: var(--color-on-action);
+  box-shadow: inset 0 0 0 1px var(--glass-border), 0 12px 40px -16px var(--active-fill);
 }
 .liked-cover svg { width: 42%; height: auto; fill: currentColor; stroke-width: 1.25; }
 .playlist-collage {
@@ -122,6 +136,8 @@
 
 @container collection-page (width < 900px) {
   .collection-chrome { gap: var(--space-3); padding-top: var(--space-4); }
+  .music-tabs { gap: var(--space-1); }
+  .music-tabs button { padding-inline: 10px; font-size: .875rem; }
 }
 
 .playlist-editor { display: grid; gap: var(--space-4); padding: var(--space-6); }
@@ -132,13 +148,22 @@
 .playlist-picker { display: grid; grid-template-columns: minmax(0, 1fr); overflow-y: auto; max-height: 48vh; scrollbar-width: thin; }
 .playlist-picker button { justify-content: start; text-align: left; height: auto; min-height: 40px; overflow-wrap: anywhere; }
 .playlist-picker p { padding: var(--space-3); font-size: var(--text-metadata); color: var(--color-fg-dim); }
-.saved-tracks { overflow-y: auto; }
+.saved-tracks {
+  overflow-y: auto;
+  padding: var(--space-2);
+  background: var(--panel-fill);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-panel);
+  scrollbar-width: thin;
+}
 .saved-tracks li {
   display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr) auto 3rem;
-  gap: var(--space-3); align-items: center; padding: 7px; color: var(--color-fg-dim); font-size: .875rem;
+  gap: var(--space-3); align-items: center; padding: 8px 12px; color: var(--color-fg-dim); font-size: .9375rem;
+  transition: background-color var(--motion-feedback);
   border-radius: var(--radius-control);
 }
-.saved-tracks li:hover { background: var(--color-surface); }
-.saved-tracks li > button:first-child { display: flex; align-items: center; gap: var(--space-3); color: var(--color-fg); font-weight: 560; }
+.saved-tracks li:is(:hover, :focus-within) { background: var(--control-fill); }
+.saved-tracks li > * { min-width: 0; }
+.saved-tracks li > button:first-child { display: flex; align-items: center; gap: var(--space-3); color: var(--color-fg); font-weight: 600; }
 .saved-tracks li > button:first-child:hover { color: var(--color-accent); }
 .saved-tracks li > span:last-child { text-align: right; font-variant-numeric: tabular-nums; }

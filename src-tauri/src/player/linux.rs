@@ -16,8 +16,15 @@ pub(super) fn find_executable(name: &OsStr) -> Option<PathBuf> {
     let candidates: Vec<_> = if path.components().count() > 1 || path.is_absolute() {
         vec![path]
     } else {
-        let search = std::env::var_os("PATH")?;
-        std::env::split_paths(&search)
+        // Check the private package directory before PATH, including inside an AppImage.
+        let bundled = std::env::current_exe().ok().and_then(|exe| {
+            let bin = exe.parent()?;
+            (bin.file_name()? == "bin").then(|| bin.join("../lib/noctane/bin"))
+        });
+        let search = std::env::var_os("PATH");
+        bundled
+            .into_iter()
+            .chain(search.iter().flat_map(std::env::split_paths))
             .map(|dir| dir.join(&path))
             .collect()
     };

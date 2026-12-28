@@ -42,6 +42,7 @@ function PlaylistContent({ id }: { id: number }) {
 
 function PlaylistDetailPage({ playlist }: { playlist: PlaylistDetail }) {
   const playlistId = String(playlist.id);
+  const context = { kind: "playlist", title: playlist.name, route: { page: "playlist", id: playlist.id } } as const;
   const isCollaborative = useCollaborativePlaylistStore((state) => state.isCollaborative(playlistId));
   const [collabOpen, setCollabOpen] = useState(false);
   const tracks = useMemo(() => playlist.entries.map((entry) => entry.track), [playlist.entries]);
@@ -75,7 +76,7 @@ function PlaylistDetailPage({ playlist }: { playlist: PlaylistDetail }) {
         )}
         actions={(
           <>
-            <PlaybackActions tracks={playable} emptyReason="No playable tracks in this playlist" />
+            <PlaybackActions context={context} tracks={playable} emptyReason="No playable tracks in this playlist" />
             <AddSongs playlist={playlist} />
             <PlaylistEditor playlist={playlist} />
             <ShareButton kind="playlist" id={playlistId} title={playlist.name} sub={pluralize(playlist.trackCount, "song")} artworkUrl={playlist.artworkPath ?? covers[0]} />
@@ -87,7 +88,7 @@ function PlaylistDetailPage({ playlist }: { playlist: PlaylistDetail }) {
       />
       <MusicSection title="Tracklist" className="collection-section">
         {tracks.length > 0 ? (
-          <TrackList tracks={sorted} sort={sort} onSort={toggleSort} onRemove={remove} columns={PLAYLIST_COLUMNS} numbering="position" rowHeight={56} presentation="music" />
+          <TrackList context={context} tracks={sorted} sort={sort} onSort={toggleSort} onRemove={remove} columns={PLAYLIST_COLUMNS} numbering="position" rowHeight={56} presentation="music" />
         ) : (
           <EmptyState icon={ListMusic} title="This playlist is empty" description="Choose Add songs to pick music from your library." />
         )}

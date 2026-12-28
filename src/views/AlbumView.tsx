@@ -40,6 +40,7 @@ function AlbumContent({ id }: { id: number }) {
   const columns = { ...ALBUM_COLUMNS, artwork: true, artist: false };
 
   const playerTracks = localQueue(tracks);
+  const context = { kind: "album", title: album.title, route: { page: "album", id } } as const;
 
   // Other albums by the same artist (discography "See more").
   const otherAlbums = allAlbums.filter((a) => a.artistId === album.artistId && a.id !== album.id);
@@ -62,7 +63,7 @@ function AlbumContent({ id }: { id: number }) {
         )}
         actions={(
           <>
-            <PlaybackActions tracks={playerTracks} emptyReason="No playable tracks for this album" />
+            <PlaybackActions context={context} tracks={playerTracks} emptyReason="No playable tracks for this album" />
             <ShareButton kind="album" id={`album:${album.id}`} title={album.title} sub={album.artistName ?? UNKNOWN_ARTIST} artworkUrl={album.artworkPath} />
             <RatingStars trackId={`album:${id}`} entityLabel="album" currentRating={rating} onRate={(value) => setRating("album", String(id), value)} size="sm" />
           </>
@@ -74,7 +75,7 @@ function AlbumContent({ id }: { id: number }) {
         ) : !tracksQuery.data && tracksQuery.loading ? (
           <MusicLoading label="Loading tracks…" />
         ) : tracks.length > 0 ? (
-          <TrackList tracks={tracks} columns={columns} numbering="trackNumber" rowHeight={56} presentation="music" />
+          <TrackList context={context} tracks={tracks} columns={columns} numbering="trackNumber" rowHeight={56} presentation="music" />
         ) : <EmptyState icon={Disc3} title="No tracks yet" />}
       </MusicSection>
       {otherAlbums.length > 0 && (

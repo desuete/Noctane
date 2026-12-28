@@ -229,11 +229,23 @@ impl SecretStore for MemoryStore {
 }
 
 const SECRET_KEYS: &[&str] = &[
-    KEY_SOUNDCLOUD_CLIENT_ID, KEY_SOUNDCLOUD_CLIENT_SECRET,
-    "google.client_id", "google.client_secret", "google.access_token", "google.refresh_token",
-    "google.access_token_expires_at", "google.id", "google.email", "google.name", "google.picture",
-    "supabase.access_token", "supabase.refresh_token", "supabase.access_token_expires_at",
-    "supabase.discord_pending", "supabase.email_pending", "supabase.session_project",
+    KEY_SOUNDCLOUD_CLIENT_ID,
+    KEY_SOUNDCLOUD_CLIENT_SECRET,
+    "google.client_id",
+    "google.client_secret",
+    "google.access_token",
+    "google.refresh_token",
+    "google.access_token_expires_at",
+    "google.id",
+    "google.email",
+    "google.name",
+    "google.picture",
+    "supabase.access_token",
+    "supabase.refresh_token",
+    "supabase.access_token_expires_at",
+    "supabase.discord_pending",
+    "supabase.email_pending",
+    "supabase.session_project",
 ];
 
 /// The result of the last connection check of a provider.
@@ -376,11 +388,19 @@ impl ProviderConfig {
                     // Expiry must be a valid i64 Unix timestamp.
                     v.parse::<i64>()
                         .map_err(|_| AppError::Provider("Invalid token expiry".into()))?;
-                } else if matches!(key, "supabase.discord_pending" | "supabase.email_pending" | "supabase.session_project") {
+                } else if matches!(
+                    key,
+                    "supabase.discord_pending"
+                        | "supabase.email_pending"
+                        | "supabase.session_project"
+                ) {
                     if v.len() > 4096 || v.chars().any(char::is_control) {
                         return Err(AppError::Provider("Invalid Supabase credential.".into()));
                     }
-                } else if matches!(key, "google.id" | "google.email" | "google.name" | "google.picture") {
+                } else if matches!(
+                    key,
+                    "google.id" | "google.email" | "google.name" | "google.picture"
+                ) {
                     if v.len() > 4096 || v.chars().any(char::is_control) {
                         return Err(AppError::Provider("Invalid Google profile field.".into()));
                     }

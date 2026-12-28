@@ -53,6 +53,54 @@ pub fn settings_library_folders(db: State<'_, Db>) -> AppResult<Option<Vec<Strin
     read(&db, FOLDERS_KEY)
 }
 
+fn load_taste(db: &Db, owner: &str) -> AppResult<Option<serde_json::Value>> {
+    let json: Option<String> = db.with(|conn| {
+        Ok(conn
+            .query_row(
+                "SELECT profile FROM music_taste WHERE owner = ?1",
+                [owner],
+                |r| r.get(0),
+            )
+            .optional()?)
+    })?;
+    json.map(|value| {
+        serde_json::from_str(&value).map_err(|_| invalid("Invalid music taste profile"))
+    })
+    .transpose()
+}
+
+fn save_taste(db: &Db, owner: &str, profile: &serde_json::Value) -> AppResult<()> {
+    let json = profile.to_string();
+    if owner.is_empty() || owner.len() > 128 || json.len() > 1_048_576 || !profile.is_object() {
+        return Err(invalid("Invalid music taste profile"));
+    }
+    db.with(|conn| {
+        conn.execute(
+            "INSERT INTO music_taste (owner, profile) VALUES (?1, ?2)
+             ON CONFLICT(owner) DO UPDATE SET profile = excluded.profile",
+            (owner, json),
+        )?;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub fn settings_music_taste(
+    db: State<'_, Db>,
+    owner: String,
+) -> AppResult<Option<serde_json::Value>> {
+    load_taste(&db, &owner)
+}
+
+#[tauri::command]
+pub fn settings_set_music_taste(
+    db: State<'_, Db>,
+    owner: String,
+    profile: serde_json::Value,
+) -> AppResult<()> {
+    save_taste(&db, &owner, &profile)
+}
+
 fn validate_folders(paths: Vec<String>, previous: &[String]) -> AppResult<Vec<String>> {
     if paths.len() > 256 {
         return Err(invalid("Select at most 256 music folders."));
@@ -702,6 +750,21 @@ mod tests {
     }
 
     #[test]
+    fn music_taste_survives_reopen_and_is_scoped_to_the_owner() {
+        let path = std::env::temp_dir().join(format!("noctane-taste-{}.db", uuid::Uuid::new_v4()));
+        let db = Db::new(crate::db::open(&path).unwrap());
+        let data = serde_json::json!({"genres": ["Jazz"], "hidden": ["local:2"]});
+        save_taste(&db, "a", &data).unwrap();
+        assert!(save_taste(&db, "a", &serde_json::Value::Null).is_err());
+        drop(db);
+        let db = Db::new(crate::db::open(&path).unwrap());
+        assert_eq!(load_taste(&db, "a").unwrap(), Some(data));
+        assert_eq!(load_taste(&db, "b").unwrap(), None);
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn typed_preferences_survive_reopening_the_library_database() {
         let path =
             std::env::temp_dir().join(format!("noctane-settings-{}.db", uuid::Uuid::new_v4()));
@@ -892,7 +955,9 @@ impl AudioSettings {
             return Err(invalid("Crossfade must be between 0 and 12 seconds."));
         }
         if self.exclusive && self.crossfade_seconds > 0 {
-            return Err(invalid("Turn off exclusive output before enabling crossfade."));
+            return Err(invalid(
+                "Turn off exclusive output before enabling crossfade.",
+            ));
         }
         if !cfg!(target_os = "linux") && self.crossfade_seconds > 0 {
             return Err(invalid("Crossfade requires native Linux playback."));
@@ -918,16 +983,20 @@ mod playback_preferences_tests {
 
     #[test]
     fn legacy_defaults_and_restarted_audio_preferences_match() {
-        let dir = std::env::temp_dir().join(format!("noctane-audio-settings-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("noctane-audio-settings-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("settings.sqlite");
         {
             let db = Db::new(crate::db::open(&path).unwrap());
             db.with(|conn| {
-                conn.execute("INSERT INTO provider_settings (key, value) VALUES (?1, ?2)",
-                    [AUDIO_KEY, r#"{"normalize":true,"gapless":false}"#])?;
+                conn.execute(
+                    "INSERT INTO provider_settings (key, value) VALUES (?1, ?2)",
+                    [AUDIO_KEY, r#"{"normalize":true,"gapless":false}"#],
+                )?;
                 Ok(())
-            }).unwrap();
+            })
+            .unwrap();
             let legacy = audio_preferences(&db).unwrap();
             assert!(legacy.normalize);
             assert!(!legacy.gapless);
@@ -937,14 +1006,18 @@ mod playback_preferences_tests {
             let patch: AudioPatch = serde_json::from_value(serde_json::json!({
                 "crossfadeSeconds": seconds,
                 "quality": "dataSaver"
-            })).unwrap();
+            }))
+            .unwrap();
             let changed = patch.apply(&legacy);
             changed.validate().unwrap();
             write(&db, AUDIO_KEY, &changed).unwrap();
         }
         let db = Db::new(crate::db::open(&path).unwrap());
         let restored = audio_preferences(&db).unwrap();
-        assert_eq!(restored.crossfade_seconds, if cfg!(target_os = "linux") { 8 } else { 0 });
+        assert_eq!(
+            restored.crossfade_seconds,
+            if cfg!(target_os = "linux") { 8 } else { 0 }
+        );
         assert_eq!(restored.quality, AudioQuality::DataSaver);
         assert!(restored.normalize);
         drop(db);
@@ -955,7 +1028,8 @@ mod playback_preferences_tests {
     fn invalid_crossfade_and_quality_are_rejected() {
         let patch: AudioPatch = serde_json::from_str(r#"{"crossfadeSeconds":13}"#).unwrap();
         assert!(patch.apply(&AudioSettings::default()).validate().is_err());
-        let patch: AudioPatch = serde_json::from_str(r#"{"crossfadeSeconds":4,"exclusive":true}"#).unwrap();
+        let patch: AudioPatch =
+            serde_json::from_str(r#"{"crossfadeSeconds":4,"exclusive":true}"#).unwrap();
         assert!(patch.apply(&AudioSettings::default()).validate().is_err());
         assert!(serde_json::from_str::<AudioPatch>(r#"{"quality":"lossless"}"#).is_err());
         assert!(serde_json::from_str::<AudioPatch>(r#"{"crossfadeSeconds":-1}"#).is_err());
@@ -999,7 +1073,9 @@ pub async fn settings_set_audio(
         && settings.quality != previous.quality
         && !player.supports_data_saver()
     {
-        return Err(invalid("Data saver requires yt-dlp for native YouTube Music playback."));
+        return Err(invalid(
+            "Data saver requires yt-dlp for native YouTube Music playback.",
+        ));
     }
     if settings.output_device != "auto"
         && settings.output_device != previous.output_device

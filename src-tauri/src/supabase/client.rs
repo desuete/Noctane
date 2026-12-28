@@ -1151,10 +1151,21 @@ mod tests {
     #[test]
     fn settings_validate_account_fields() {
         assert!(AccountChange::DisplayName(" \n ".into()).payload().is_err());
-        assert!(super::AccountChange::Username("with spaces".into()).payload().is_err());
-        assert!(super::AccountChange::Email("not-an-address".into()).payload().is_err());
-        assert!(super::AccountChange::Password("short".into()).payload().is_err());
-        assert_eq!(super::AccountChange::Username("new_handle".into()).payload().unwrap()["data"]["username"], "new_handle");
+        assert!(super::AccountChange::Username("with spaces".into())
+            .payload()
+            .is_err());
+        assert!(super::AccountChange::Email("not-an-address".into())
+            .payload()
+            .is_err());
+        assert!(super::AccountChange::Password("short".into())
+            .payload()
+            .is_err());
+        assert_eq!(
+            super::AccountChange::Username("new_handle".into())
+                .payload()
+                .unwrap()["data"]["username"],
+            "new_handle"
+        );
     }
 
     #[tokio::test]
@@ -1215,7 +1226,10 @@ mod tests {
 
     #[tokio::test]
     async fn settings_restore_identity_from_the_supabase_user_endpoint() {
-        use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -1228,16 +1242,46 @@ mod tests {
             assert!(request.starts_with("get /auth/v1/user http/"));
             assert!(request.contains("authorization: bearer sample-token"));
             let body = r#"{"id":"test-user-id","email":"listener@example.test","user_metadata":{"name":"Listener","username":"restored"}}"#;
-            connection.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            connection
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
         });
 
         let config = make_config(Arc::new(crate::catalog::config::MemoryStore::default()));
-        config.set_stored_config(LEGACY_PROJECT_URL, Some(&base_url)).unwrap();
-        config.set_credential(super::KEY_ACCESS_TOKEN, Some("sample-token".into())).unwrap();
-        config.set_credential(super::KEY_ACCESS_TOKEN_EXPIRES_AT, Some((chrono::Utc::now().timestamp() + 3600).to_string())).unwrap();
-        let client = SupabaseClient { client: reqwest::Client::builder().timeout(std::time::Duration::from_secs(3)).build().unwrap(), config, base_url, anon_key: "test-key".into(), auth_callbacks: Default::default() };
+        config
+            .set_stored_config(LEGACY_PROJECT_URL, Some(&base_url))
+            .unwrap();
+        config
+            .set_credential(super::KEY_ACCESS_TOKEN, Some("sample-token".into()))
+            .unwrap();
+        config
+            .set_credential(
+                super::KEY_ACCESS_TOKEN_EXPIRES_AT,
+                Some((chrono::Utc::now().timestamp() + 3600).to_string()),
+            )
+            .unwrap();
+        let client = SupabaseClient {
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .unwrap(),
+            config,
+            base_url,
+            anon_key: "test-key".into(),
+            auth_callbacks: Default::default(),
+        };
         let status = client.status().await.unwrap();
-        assert_eq!(status.session_status, super::SessionStatus::AuthenticatedOnline);
+        assert_eq!(
+            status.session_status,
+            super::SessionStatus::AuthenticatedOnline
+        );
         assert_eq!(status.user_id.as_deref(), Some("test-user-id"));
         assert_eq!(status.username.as_deref(), Some("restored"));
         server.await.unwrap();
@@ -1247,13 +1291,27 @@ mod tests {
     async fn development_without_a_project_reports_sign_in_unavailable() {
         let config = make_config(Arc::new(TestStore::new()));
         let client = SupabaseClient::with_project(Client::new(), config, "", "");
-        assert_eq!(client.status().await.unwrap().session_status, SessionStatus::NotConfigured);
         assert_eq!(
-            client.sign_in("user@example.test".into(), "fixture".into()).await.err().unwrap().message(),
+            client.status().await.unwrap().session_status,
+            SessionStatus::NotConfigured
+        );
+        assert_eq!(
+            client
+                .sign_in("user@example.test".into(), "fixture".into())
+                .await
+                .err()
+                .unwrap()
+                .message(),
             NO_PROJECT,
         );
-        assert_eq!(client.begin_discord_sign_in(|_| panic!("missing project opened a browser"))
-            .await.unwrap_err().message(), NO_PROJECT);
+        assert_eq!(
+            client
+                .begin_discord_sign_in(|_| panic!("missing project opened a browser"))
+                .await
+                .unwrap_err()
+                .message(),
+            NO_PROJECT
+        );
     }
 
     #[tokio::test]
@@ -1266,23 +1324,46 @@ mod tests {
         let client = SupabaseClient::new(Client::new(), config);
         if BUILD_URL.is_empty() {
             assert!(BUILD_KEY.is_empty());
-            assert_eq!(client.status().await.unwrap().session_status, SessionStatus::NotConfigured);
+            assert_eq!(
+                client.status().await.unwrap().session_status,
+                SessionStatus::NotConfigured
+            );
         } else {
             assert_eq!(client.configured_values().unwrap(), (BUILD_URL, BUILD_KEY));
-            assert_eq!(client.status().await.unwrap().session_status, SessionStatus::NoSession);
+            assert_eq!(
+                client.status().await.unwrap().session_status,
+                SessionStatus::NoSession
+            );
         }
     }
 
     #[tokio::test]
     async fn a_session_from_a_different_project_can_be_cleared_locally() {
         let config = make_config(Arc::new(TestStore::new()));
-        config.set_credential(KEY_SESSION_PROJECT, Some("https://old.example".into())).unwrap();
-        config.set_credential(KEY_ACCESS_TOKEN, Some("fixture-access".into())).unwrap();
-        config.set_credential(KEY_REFRESH_TOKEN, Some("fixture-refresh".into())).unwrap();
-        let client = SupabaseClient::with_project(Client::new(), config, "http://127.0.0.1:1", "fixture-key");
-        assert_eq!(client.status().await.unwrap().session_status, SessionStatus::SessionInvalid);
+        config
+            .set_credential(KEY_SESSION_PROJECT, Some("https://old.example".into()))
+            .unwrap();
+        config
+            .set_credential(KEY_ACCESS_TOKEN, Some("fixture-access".into()))
+            .unwrap();
+        config
+            .set_credential(KEY_REFRESH_TOKEN, Some("fixture-refresh".into()))
+            .unwrap();
+        let client = SupabaseClient::with_project(
+            Client::new(),
+            config,
+            "http://127.0.0.1:1",
+            "fixture-key",
+        );
+        assert_eq!(
+            client.status().await.unwrap().session_status,
+            SessionStatus::SessionInvalid
+        );
         client.sign_out().await.unwrap();
-        assert_eq!(client.status().await.unwrap().session_status, SessionStatus::NoSession);
+        assert_eq!(
+            client.status().await.unwrap().session_status,
+            SessionStatus::NoSession
+        );
         assert!(client.config.get_credential(KEY_SESSION_PROJECT).is_none());
     }
 
@@ -1468,7 +1549,10 @@ mod tests {
         assert!(token.access_token.is_none());
         assert!(token.refresh_token.is_none());
         assert!(token.user.is_some());
-        assert_eq!(token.user.unwrap().email.as_deref(), Some("newuser@example.com"));
+        assert_eq!(
+            token.user.unwrap().email.as_deref(),
+            Some("newuser@example.com")
+        );
     }
 
     #[tokio::test]
@@ -1616,7 +1700,9 @@ mod tests {
         let store = Arc::new(TestStore::new());
         let config = make_config(store.clone());
         // Supabase must be configured for status() to proceed past the config check.
-        config.set_credential(KEY_SESSION_PROJECT, Some("http://127.0.0.1:1".into())).unwrap();
+        config
+            .set_credential(KEY_SESSION_PROJECT, Some("http://127.0.0.1:1".into()))
+            .unwrap();
         store.set(KEY_ACCESS_TOKEN, "old-access-token").unwrap();
         store.set(KEY_REFRESH_TOKEN, "old-refresh-token").unwrap();
         store

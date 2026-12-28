@@ -8,8 +8,7 @@ import { useYtDlpPrefetch } from "@/hooks/useYtDlpPrefetch";
 import type { CatalogAlbum, CatalogArtist, CatalogTrack, Genre } from "@/types/catalog";
 import { formatDuration, pluralize, releaseYear } from "@/utils/format";
 import { AvailabilityBadge } from "./badges";
-import { artistRoute } from "./CatalogTrackRow";
-import { UNKNOWN_ARTIST } from "@/library/search";
+import { TrackArtistCredit } from "./CatalogTrackRow";
 import { cn } from "@/utils/cn";
 
 const isDev = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
@@ -103,35 +102,6 @@ export function AlbumArtistCredits({
   );
 }
 
-function TrackArtistCredit({ track }: { track: CatalogTrack }) {
-  const credits = track.artistCredits?.filter((c) => c.text.length > 0) ?? [];
-  const hasRefSegments = credits.some((c) => c.artistRef);
-  if (credits.length > 0 && hasRefSegments) {
-    return (
-      <span className="min-w-0 truncate">
-        {credits.map((credit, i) => {
-          const route = credit.artistRef
-            ? { page: "catalogArtist" as const, provider: credit.artistRef.provider, id: credit.artistRef.id }
-            : null;
-          if (route) {
-            return (
-              <EntityLink key={i} route={route} className="inline">
-                {credit.text}
-              </EntityLink>
-            );
-          }
-          return (
-            <span key={i} className={credit.text.trim().length === 0 ? undefined : "text-fg-dim"}>
-              {credit.text}
-            </span>
-          );
-        })}
-      </span>
-    );
-  }
-  return <EntityLink route={artistRoute(track)}>{track.artistName ?? UNKNOWN_ARTIST}</EntityLink>;
-}
-
 /** A track as a card (used in shelves). Clicking the artwork plays it in a fresh queue. */
 export function CatalogTrackCard({ track, presentation }: { track: CatalogTrack; presentation?: "home-sequence" | "home-feature" | "home-recommendation" }) {
   const playable = track.playback.kind === "full";
@@ -165,7 +135,7 @@ export function CatalogTrackCard({ track, presentation }: { track: CatalogTrack;
         <div className="home-feature-copy">
           <p className="home-feature-kind">From your recommendations</p>
           <h2 title={track.title}>{track.title}</h2>
-          <div className="home-feature-credit"><TrackArtistCredit track={track} /></div>
+          <div className="home-feature-credit"><TrackArtistCredit track={track} card /></div>
           {track.durationMs > 0 && <p className="home-feature-source">{formatDuration(track.durationMs)}</p>}
           <button type="button" className="home-feature-action home-feature-play app-button-motion" {...playProps}>
             <Play size={16} fill="currentColor" aria-hidden="true" /> Play song
@@ -184,7 +154,7 @@ export function CatalogTrackCard({ track, presentation }: { track: CatalogTrack;
         </button>
         <div className="home-sequence-copy">
           <p title={track.title}>{track.title}</p>
-          <span className="home-sequence-artist"><TrackArtistCredit track={track} /></span>
+          <span className="home-sequence-artist"><TrackArtistCredit track={track} card /></span>
           {!playable && <AvailabilityBadge kind={track.playback.kind} reason={track.playback.reason} />}
         </div>
         {track.durationMs > 0 && <span className="home-sequence-duration">{formatDuration(track.durationMs)}</span>}
@@ -214,7 +184,7 @@ export function CatalogTrackCard({ track, presentation }: { track: CatalogTrack;
       <div className="catalog-track-meta px-4 pb-3">
         {recommendation && <p className="media-card-title" title={track.title}>{track.title}</p>}
         <div className="media-card-meta mt-1 flex min-w-0 items-center gap-2 text-xs text-fg-dim">
-          <TrackArtistCredit track={track} />
+          <TrackArtistCredit track={track} card />
         </div>
         <div className="catalog-track-details mt-1 flex items-center gap-2">
           <AvailabilityBadge kind={track.playback.kind} reason={track.playback.reason} />

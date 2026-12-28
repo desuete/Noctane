@@ -23,6 +23,11 @@ pub enum DiscordConnectionStatus {
 #[serde(default, rename_all = "camelCase")]
 pub struct DiscordSettings {
     pub enabled: bool,
+    pub status_line: String,
+    pub show_artist_badge: bool,
+    pub show_when_paused: bool,
+    pub listen_button: bool,
+    pub download_button: bool,
     #[serde(alias = "show_title")]
     pub show_title: bool,
     #[serde(alias = "show_artist")]
@@ -57,6 +62,11 @@ impl Default for DiscordSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            status_line: "artist".into(),
+            show_artist_badge: true,
+            show_when_paused: true,
+            listen_button: false,
+            download_button: false,
             show_title: true,
             show_artist: true,
             show_album: true,
@@ -76,7 +86,16 @@ impl Default for DiscordSettings {
 }
 
 impl DiscordSettings {
+    fn active(&self) -> bool {
+        self.enabled && self.display_mode != "disabled"
+    }
+
     pub fn validate(&self) -> crate::error::AppResult<()> {
+        if !matches!(self.status_line.as_str(), "artist" | "track" | "album") {
+            return Err(crate::error::AppError::Provider(
+                "Select a valid Discord status line.".into(),
+            ));
+        }
         if !matches!(
             self.display_mode.as_str(),
             "current_track" | "custom_text" | "minimal" | "disabled"
@@ -97,99 +116,178 @@ impl DiscordSettings {
     }
 }
 
-/// Discord client state, managed as Tauri state.
-pub struct DiscordManager {
-    pub client: tokio::sync::Mutex<Option<client::DiscordClient>>,
-    pub settings: tokio::sync::RwLock<DiscordSettings>,
-    pub status: tokio::sync::RwLock<DiscordConnectionStatus>,
+/// Serialize settings, socket writes and reconnects so a clear cannot race a replay.
+pub struct DiscordManager(tokio::sync::Mutex<Session>);
+
+struct Session {
+    enabled: bool,
+    client: client::DiscordClient,
+    status: DiscordConnectionStatus,
+    activity: Option<serde_json::Value>,
 }
 
 impl DiscordManager {
     pub fn new(settings: DiscordSettings) -> Self {
-        DiscordManager {
-            client: tokio::sync::Mutex::new(None),
-            settings: tokio::sync::RwLock::new(settings),
-            status: tokio::sync::RwLock::new(DiscordConnectionStatus::Disconnected),
-        }
+        Self(tokio::sync::Mutex::new(Session {
+            enabled: settings.active(),
+            client: client::DiscordClient::new(),
+            status: DiscordConnectionStatus::Disconnected,
+            activity: None,
+        }))
     }
+}
 
-    pub async fn try_connect(&self) {
-        let settings = self.settings.read().await;
-        if !settings.enabled || settings.display_mode == "disabled" {
+impl Session {
+    async fn maintain(&mut self) {
+        if !self.enabled || self.client.is_connected() && self.client.ping().await.is_ok() {
             return;
         }
-        let mut client = self.client.lock().await;
-        let _ = self.ensure_connection(&mut client).await;
+        self.reconnect(client::socket_candidates()).await;
     }
 
-    async fn ensure_connection(
-        &self,
-        slot: &mut Option<client::DiscordClient>,
-    ) -> Result<(), String> {
-        let client = slot.get_or_insert_with(client::DiscordClient::new);
-        let result = if client.is_connected() {
-            Ok(())
-        } else {
-            client.connect(DISCORD_CLIENT_ID).await
-        };
-        *self.status.write().await = match &result {
+    async fn reconnect(&mut self, paths: Vec<std::path::PathBuf>) {
+        self.status = match self.client.connect(DISCORD_CLIENT_ID, paths).await {
             Ok(()) => DiscordConnectionStatus::Connected,
             Err(error) if error.contains("not running") => {
                 DiscordConnectionStatus::DiscordNotRunning
             }
             Err(_) => DiscordConnectionStatus::ConnectionFailed,
         };
+        if self.client.is_connected() && self.activity.is_some() {
+            let _ = self.publish().await;
+        }
+    }
+
+    async fn publish(&mut self) -> Result<(), String> {
+        let result = match &self.activity {
+            Some(activity) => self.client.update_activity(activity).await,
+            None => self.client.clear().await,
+        };
+        if !self.client.is_connected() {
+            self.status = DiscordConnectionStatus::Disconnected;
+        } else if result.is_err() {
+            // A rejected replacement must not leave the previous song visible.
+            self.activity = None;
+            if self.client.clear().await.is_err() {
+                self.disconnect();
+            }
+        }
         result
     }
 
-    pub async fn send(&self, activity: serde_json::Value) -> Result<(), String> {
-        let settings = self.settings.read().await;
-        if !settings.enabled || settings.display_mode == "disabled" {
+    fn disconnect(&mut self) {
+        self.client = client::DiscordClient::new();
+        self.status = DiscordConnectionStatus::Disconnected;
+    }
+
+    async fn update(&mut self, activity: Option<serde_json::Value>) -> Result<(), String> {
+        if !self.enabled || self.activity == activity {
             return Ok(());
         }
-        let mut slot = self.client.lock().await;
-        self.ensure_connection(&mut slot).await?;
-        let client = slot.as_mut().unwrap();
-        let result = client.update_activity(&activity).await;
-        if !client.is_connected() {
-            *self.status.write().await = DiscordConnectionStatus::Disconnected;
+        self.activity = activity;
+        if self.client.is_connected() {
+            self.publish().await?;
         }
-        result
+        Ok(())
     }
 
-    pub async fn clear(&self, keep_connection: bool) -> Result<(), String> {
-        let mut slot = self.client.lock().await;
-        let result = if let Some(client) = slot.as_mut() {
-            client.clear().await
+    async fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled == enabled {
+            return;
+        }
+        self.enabled = enabled;
+        if enabled {
+            self.maintain().await;
         } else {
-            Ok(())
-        };
-        if !keep_connection {
-            *slot = None;
+            self.activity = None;
+            let _ = self.client.clear().await;
+            self.disconnect();
         }
-        if (!keep_connection || result.is_err())
-            && slot.as_ref().is_none_or(|client| !client.is_connected())
-        {
-            *self.status.write().await = DiscordConnectionStatus::Disconnected;
-        }
-        result
     }
 }
 
-/// Background task: repeatedly attempts to connect to Discord until successful,
-/// then polls every 5s to detect Discord closing/restarting.
 pub async fn auto_connect_task(handle: tauri::AppHandle) {
     let manager = handle.state::<DiscordManager>();
     loop {
-        manager.try_connect().await;
-        let connected = *manager.status.read().await == DiscordConnectionStatus::Connected;
-        if connected {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-        } else {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        }
+        manager.0.lock().await.maintain().await;
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     }
 }
 
 mod client;
 pub mod commands;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{UnixListener, UnixStream},
+    };
+
+    async fn frame(socket: &mut UnixStream, op: u32) -> Value {
+        assert_eq!(socket.read_u32_le().await.unwrap(), op);
+        let mut data = vec![0; socket.read_u32_le().await.unwrap() as usize];
+        socket.read_exact(&mut data).await.unwrap();
+        serde_json::from_slice(&data).unwrap()
+    }
+
+    async fn reply(socket: &mut UnixStream, op: u32, body: Value) {
+        let data = body.to_string();
+        socket.write_u32_le(op).await.unwrap();
+        socket.write_u32_le(data.len() as u32).await.unwrap();
+        socket.write_all(data.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_changes_are_replayed_once_and_disable_clears_and_disconnects() {
+        let path = std::env::temp_dir().join(format!("discord-test-{}", uuid::Uuid::new_v4()));
+        let mut session = DiscordManager::new(DiscordSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .0
+        .into_inner();
+        session.reconnect(vec![path.clone()]).await;
+        assert_eq!(session.status, DiscordConnectionStatus::DiscordNotRunning);
+        session
+            .update(Some(json!({"details":"Previous"})))
+            .await
+            .unwrap();
+        let latest = json!({"details":"Current","type":2});
+        session.update(Some(latest.clone())).await.unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            for run in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert_eq!(frame(&mut socket, 0).await["client_id"], DISCORD_CLIENT_ID);
+                reply(&mut socket, 1, json!({"cmd":"DISPATCH","evt":"READY"})).await;
+                let update = frame(&mut socket, 1).await;
+                assert_eq!(update["args"]["activity"]["details"], "Current");
+                reply(&mut socket, 1, json!({"nonce":update["nonce"]})).await;
+                if run == 0 {
+                    continue;
+                }
+                let ping = frame(&mut socket, 3).await;
+                reply(&mut socket, 4, ping).await;
+                let clear = frame(&mut socket, 1).await;
+                assert!(clear["args"]["activity"].is_null());
+                reply(&mut socket, 1, json!({"nonce":clear["nonce"]})).await;
+                assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+            }
+        });
+        session.reconnect(vec![path.clone()]).await;
+        assert!(session.client.ping().await.is_err());
+        assert!(!session.client.is_connected());
+        session.reconnect(vec![path.clone()]).await;
+        session.update(Some(latest)).await.unwrap();
+        session.maintain().await;
+        assert_eq!(session.status, DiscordConnectionStatus::Connected);
+        session.set_enabled(false).await;
+        assert_eq!(session.status, DiscordConnectionStatus::Disconnected);
+        assert!(session.activity.is_none());
+        server.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}

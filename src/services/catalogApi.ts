@@ -96,8 +96,8 @@ export const catalogApi = {
     );
   },
   /** Fetches a fresh playable URL for the browser fallback engine (rejects with the reason). */
-  playback: (provider: ProviderId, id: string) =>
-    invoke<ResolvedPlayback>("catalog_playback", { provider, id }),
+  playback: (provider: ProviderId, id: string, rejectedUrl?: string) =>
+    invoke<ResolvedPlayback>("catalog_playback", { provider, id, rejectedUrl }),
   /** Prefetches a track's stream into the backend cache without returning it.
    *  Call when the current track starts playing so the next track's stream
    *  is already resolved when the user skips to it. */
@@ -121,7 +121,7 @@ export const catalogApi = {
   /** Reads a key-value application setting from provider_settings. */
   getProviderSetting: (key: string) =>
     invoke<string | null>("catalog_get_provider_setting", { key }),
-  /** Gets related/watch-next tracks from YouTube Music for a given video ID. */
+  /** Provider-native radio or related tracks. */
   watchNext: (provider: ProviderId, id: string) =>
     invoke<CatalogTrack[]>("catalog_watch_next", { provider, id }),
   clearCredentials: (provider: ProviderId) => invoke<void>("catalog_clear_credentials", { provider }),

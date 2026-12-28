@@ -97,6 +97,8 @@ struct Track {
     title: Option<String>,
     /// Milliseconds.
     duration: Option<u64>,
+    genre: Option<String>,
+    bpm: Option<f64>,
     artwork_url: Option<String>,
     permalink_url: Option<String>,
     access: Option<String>,
@@ -194,6 +196,8 @@ fn map_track(t: &Track) -> Option<CatalogTrack> {
         license_url: None,
         isrc: non_empty(&t.isrc),
         musicbrainz_id: None,
+        genre: non_empty(&t.genre),
+        bpm: t.bpm.filter(|v| v.is_finite() && *v > 0.0),
         playback: playback_of(t.access.as_deref()),
     })
 }
@@ -507,6 +511,7 @@ impl SoundcloudProvider {
         Ok(ArtistDetail {
             artist,
             top_tracks,
+            related_artists: Vec::new(),
             albums: Vec::new(),
             albums_next: None,
             albums_total: None,
@@ -607,6 +612,24 @@ impl CatalogProvider for SoundcloudProvider {
         Box::pin(async move { self.artist_impl(&id).await })
     }
 
+    fn watch_next(&self, id: &str, limit: u32) -> BoxFuture<'_, Vec<CatalogTrack>> {
+        let url = format!("{API}/tracks/{}/related", encode_path(id));
+        Box::pin(async move {
+            let query = [
+                ("access", "playable".into()),
+                ("linked_partitioning", "true".into()),
+                ("limit", limit.min(200).to_string()),
+            ];
+            let result: Collection<Track> = self.collection(&self.creds, &url, &query).await?;
+            Ok(result
+                .collection
+                .iter()
+                .filter_map(map_track)
+                .filter(|t| t.playback.is_full())
+                .collect())
+        })
+    }
+
     fn resolve_stream(&self, id: &str) -> BoxFuture<'_, ResolvedPlayback> {
         let id = id.to_string();
         Box::pin(async move { self.resolve_stream_impl(&id).await })
@@ -638,7 +661,7 @@ mod tests {
     #[test]
     fn maps_a_track_with_creator_attribution_and_source_link() {
         let t = track(
-            r#"{"urn":"soundcloud:tracks:42","title":"Night Drive","duration":183000,"access":"playable",
+            r#"{"urn":"soundcloud:tracks:42","title":"Night Drive","duration":183000,"access":"playable","bpm":121.5,"genre":"House",
                 "artwork_url":"https://i1.sndcdn.com/a-large.jpg","permalink_url":"https://soundcloud.com/some-artist/night-drive",
                 "isrc":"USRC17607839","license":"cc-by-nc-sa","release_year":2021,"release_month":5,"release_day":4,
                 "user":{"urn":"soundcloud:users:7","username":"Some Artist","avatar_url":"https://i1.sndcdn.com/u.jpg",
@@ -646,6 +669,8 @@ mod tests {
         );
         let m = map_track(&t).unwrap();
         assert_eq!(m.key, "soundcloud:soundcloud:tracks:42");
+        assert_eq!(m.genre.as_deref(), Some("House"));
+        assert_eq!(m.bpm, Some(121.5));
         assert_eq!(m.artist_name.as_deref(), Some("Some Artist"));
         assert_eq!(m.artist_ref.unwrap().id, "soundcloud:users:7");
         assert_eq!(m.duration_ms, 183_000);

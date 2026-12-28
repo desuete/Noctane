@@ -39,16 +39,22 @@ futures-util = "0.3"
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
 rand = "0.8"
 sha2 = "0.10"
+unicode-normalization = "0.1"
 urlencoding = "2.1"
 noctane-music-core = { path = "../crates/noctane-music-core" }
 
 [dev-dependencies]
 url = "2"
+mockito = "1.4"
+quick-xml = "0.42"
+serde-saphyr = { version = "3.1", default-features = false, features = ["deserialize"] }
 tauri = { version = "2.1.1", features = ["protocol-asset"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+commercial = []
 
 [target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 tauri-plugin-deep-link = "2.6.3"

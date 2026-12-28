@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1550 284" preserveAspectRatio="none">
+  <defs>
+    <radialGradient id="top" gradientUnits="userSpaceOnUse" gradientTransform="translate(1180 162) scale(620 210)" cx="0" cy="0" r="1">
+      <stop stop-color="#ab87d2" stop-opacity=".13"/>
+      <stop offset="1" stop-color="#ab87d2" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="fold" gradientUnits="userSpaceOnUse" gradientTransform="translate(1010 94) rotate(19) scale(426 130)" cx="0" cy="0" r="1">
+      <stop stop-color="#ab87d2" stop-opacity=".19"/>
+      <stop offset="1" stop-color="#ab87d2" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <path fill="url(#top)" d="M0 0H1550V84C1270 98 1145 284 850 284H0Z"/>
+  <path fill="url(#fold)" d="M0 0H700C890 68 1012 185 1240 170C1100 236 1000 284 850 284H0Z"/>
+</svg>

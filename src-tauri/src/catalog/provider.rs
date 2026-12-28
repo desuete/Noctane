@@ -157,7 +157,7 @@ pub trait Provider: Send + Sync {
             providers: Vec::new(),
         })
     }
-    /// Related/watch-next tracks from YouTube Music for a given video ID.
+    /// Provider-native recommendations for a track.
     /// Used by autoplay to build the queue dynamically.
     async fn watch_next(
         &self,
@@ -417,6 +417,12 @@ impl Provider for Soundcloud {
             .core_for(Some(creds))
             .ok_or_else(|| AppError::Provider("SoundCloud isn't configured".into()))?;
         core.artist(id, _albums).await.map_err(Into::into)
+    }
+    async fn watch_next(&self, s: &Settings, id: &str, limit: u32) -> AppResult<Vec<CatalogTrack>> {
+        let core = self
+            .core_for(Some(soundcloud_creds(s)?))
+            .ok_or_else(|| AppError::Provider("SoundCloud isn't configured".into()))?;
+        core.watch_next(id, limit).await.map_err(Into::into)
     }
     async fn resolve_stream(&self, s: &Settings, id: &str) -> AppResult<ResolvedPlayback> {
         let creds = soundcloud_creds(s)?;

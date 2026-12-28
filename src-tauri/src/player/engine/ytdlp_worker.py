@@ -1,4 +1,4 @@
-"""Private JSON-lines adapter for the Linux experimental yt-dlp worker."""
+"""Private JSON-lines adapter for the Linux yt-dlp worker."""
 
 import contextlib
 import io

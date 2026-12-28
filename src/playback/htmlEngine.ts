@@ -1,7 +1,8 @@
 import { catalogApi } from "@/services/catalogApi";
 import { errorMessage } from "@/services/libraryApi";
+import { perfLogEvent } from "@/services/perfApi";
 import { assetUrl } from "@/utils/assets";
-import type { AudioEngine, EngineHandlers } from "./engine";
+import { playTiming, type PlayTiming, type AudioEngine, type EngineHandlers } from "./engine";
 import type { PlayerTrack } from "./types";
 
 const VOLUME_KEY = "noctane.volume";
@@ -31,8 +32,8 @@ export class HtmlEngine implements AudioEngine {
   private handlers: EngineHandlers | null = null;
   /** Identifies the current `play`; stale async work compares against it. */
   private token = 0;
-  private retriedToken = -1;
   private loading = false;
+  private retryNetwork?: () => Promise<void>;
 
   constructor() {
     this.audio.preload = "auto";
@@ -43,6 +44,7 @@ export class HtmlEngine implements AudioEngine {
     this.handlers = handlers;
     const a = this.audio;
     a.addEventListener("playing", () => {
+      if (a.paused || !a.getAttribute("src")) return;
       this.loading = false;
       handlers.onStatus("playing");
     });
@@ -51,7 +53,20 @@ export class HtmlEngine implements AudioEngine {
     a.addEventListener("timeupdate", () => this.progress());
     a.addEventListener("durationchange", () => this.progress());
     a.addEventListener("ended", () => !this.loading && handlers.onEnded());
-    a.addEventListener("error", () => this.onMediaError());
+    a.addEventListener("error", () => {
+      if (this.loading || !a.error || !a.getAttribute("src")) return;
+      if (a.error.code !== MediaError.MEDIA_ERR_NETWORK || !this.retryNetwork) {
+        handlers.onError(this.mediaError());
+        return;
+      }
+      const token = this.token;
+      this.loading = true;
+      handlers.onStatus("loading");
+      void this.retryNetwork().catch((error) => {
+        if (token === this.token) handlers.onError(errorMessage(error));
+      });
+      this.retryNetwork = undefined;
+    });
   }
 
   private progress() {
@@ -59,60 +74,79 @@ export class HtmlEngine implements AudioEngine {
     this.handlers?.onProgress(this.audio.currentTime * 1000, Number.isFinite(d) ? d * 1000 : 0);
   }
 
-  private onMediaError() {
-    if (!this.audio.getAttribute("src")) return;
-    // Public file servers occasionally answer 5xx from one storage node; a quick retry
-    // usually lands on a healthy one. Retry once per track before reporting a failure.
-    if (this.retriedToken !== this.token && this.audio.error?.code !== MediaError.MEDIA_ERR_ABORTED) {
-      this.retriedToken = this.token;
-      const src = this.audio.currentSrc || this.audio.src;
-      const token = this.token;
-      setTimeout(() => {
-        if (token !== this.token) return;
-        this.audio.src = src;
-        void this.audio.play().catch(() => {});
-      }, 600);
-      return;
-    }
+  private mediaError() {
     const code = this.audio.error?.code;
-    const reason =
+    return (
       code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED
         ? "the audio source is unavailable or unsupported"
         : code === MediaError.MEDIA_ERR_NETWORK
           ? "the network connection was lost"
-          : this.audio.error?.message || "playback failed";
-    this.handlers?.onError(reason);
+          : "the audio could not be decoded"
+    );
   }
 
-  async play(track: PlayerTrack, volume: number, _requestStartedAt?: number): Promise<void> {
+  async play(track: PlayerTrack, volume: number, timing: PlayTiming = playTiming()): Promise<void> {
     const token = ++this.token;
     // Stop the previous track right away, so its `ended` can't advance the new queue.
     this.loading = true;
+    this.retryNetwork = undefined;
     this.audio.pause();
+    this.audio.removeAttribute("src");
     this.audio.volume = volume;
-    const src =
-      track.source.kind === "local"
-        ? assetUrl(track.source.filePath)
-        : (await catalogApi.playback(track.source.provider, track.source.providerId)).url;
-    if (token !== this.token) return;
-    this.audio.src = src;
-    try {
-      await this.audio.play();
-    } catch (e) {
-      // A newer request replaced this one: not a failure.
-      if (token !== this.token || (e instanceof DOMException && e.name === "AbortError")) return;
-      throw new Error(errorMessage(e));
-    }
+    const source = track.source;
+    const start = async (rejected?: string, position = 0): Promise<void> => {
+      const dispatch = performance.now();
+      const src = source.kind === "local"
+        ? assetUrl(source.filePath)
+        : (await catalogApi.playback(source.provider, source.providerId, rejected)).url;
+      if (token !== this.token) return;
+      const resolved = performance.now();
+      this.audio.src = src;
+      if (position > 0) this.audio.currentTime = position;
+      // Some WebViews fire a media error before settling the pending play promise.
+      let failed!: () => void;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          failed = () => reject(new Error(this.mediaError()));
+          this.audio.addEventListener("error", failed);
+          this.audio.play().then(resolve, reject);
+        });
+      } catch (error) {
+        if (token !== this.token) return;
+        if (!this.audio.error) throw new Error(errorMessage(error));
+        if (rejected !== undefined || source.kind === "local" || this.audio.error.code === MediaError.MEDIA_ERR_ABORTED) {
+          throw new Error(this.mediaError());
+        }
+        return start(src);
+      } finally {
+        this.audio.removeEventListener("error", failed);
+      }
+      if (token !== this.token) return;
+      if (source.kind === "catalog" && rejected === undefined) {
+        this.retryNetwork = () => start(src, this.audio.currentTime);
+      }
+      const now = performance.now();
+      perfLogEvent(crypto.randomUUID(), source.kind === "catalog" ? source.provider : null,
+        position > 0 ? "playback.html_resumed" : "playback.html_playing", JSON.stringify({
+          retried: rejected !== undefined,
+          action_to_dispatch_ms: dispatch - timing.actionAt,
+          resolve_ms: resolved - dispatch,
+          load_ms: now - resolved,
+          click_to_playing_ms: timing.clickAt !== undefined ? now - timing.clickAt : undefined,
+        }));
+    };
+    await start();
   }
 
   async pause() {
     this.audio.pause();
   }
   async resume() {
-    await this.audio.play().catch(() => {});
+    await this.audio.play();
   }
   async stop() {
     this.token++;
+    this.retryNetwork = undefined;
     this.audio.pause();
     this.audio.removeAttribute("src");
   }

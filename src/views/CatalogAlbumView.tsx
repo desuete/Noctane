@@ -10,7 +10,7 @@ import { MusicDetailHeader, MusicLoading, MusicSection } from "@/components/ui/M
 import { ErrorNotice } from "@/components/ui/ErrorNotice";
 import { PageScroll } from "@/components/ui/Layout";
 import { useCatalogQuery } from "@/hooks/useCatalogQuery";
-import { catalogQueue } from "@/playback/sources";
+import { albumTracks, catalogQueue } from "@/playback/sources";
 import { catalogApi } from "@/services/catalogApi";
 import { detailCache } from "@/services/detailCache";
 import { PROVIDER_NAMES, type AlbumDetail, type ProviderId } from "@/types/catalog";
@@ -54,24 +54,7 @@ export function CatalogAlbumView({ provider, id }: { provider: ProviderId; id: s
     }
   }, [data, stale, loading, error, provider, id]);
 
-  // Some releases only supply credits and artwork once, at album level.
-  // Leave the cached provider response and individual guest credits intact.
-  const tracks = useMemo(() => {
-    if (!data) return [];
-    const { album } = data;
-    return data.tracks.map((track) => ({
-      ...track,
-      ...(!track.artistName && !track.artistCredits?.length && !track.artistRef && {
-        artistName: album.artistName ?? album.artistCredits?.map((credit) => credit.text).join("") ?? null,
-        artistRef: album.artistRef,
-        artistCredits: album.artistCredits,
-      }),
-      albumTitle: track.albumTitle ?? album.title,
-      albumRef: track.albumRef ?? { provider: album.provider, id: album.providerId },
-      artworkUrl: track.artworkUrl ?? album.artworkUrl,
-      releaseDate: track.releaseDate ?? album.releaseDate,
-    }));
-  }, [data]);
+  const tracks = useMemo(() => data ? albumTracks(data) : [], [data]);
 
   if (error && !data) return <ErrorNotice title="Can't open this album" message={error} onRetry={reload} />;
   if (!data) return loading ? <PageScroll className="music-page"><MusicLoading label="Loading album…" detail="album" /></PageScroll> : null;
@@ -82,6 +65,7 @@ export function CatalogAlbumView({ provider, id }: { provider: ProviderId; id: s
   }
 
   const { album } = data;
+  const context = { kind: "album", title: album.title, route: { page: "catalogAlbum", provider, id } } as const;
 
   diag(
     "album.view.render",
@@ -110,7 +94,7 @@ export function CatalogAlbumView({ provider, id }: { provider: ProviderId; id: s
         )}
         actions={(
           <>
-            <PlaybackActions tracks={catalogQueue(tracks)} emptyReason="None of this album's tracks can be played" />
+            <PlaybackActions context={context} tracks={catalogQueue(tracks)} emptyReason="None of this album's tracks can be played" />
             <ExternalLink url={album.externalUrl} label={`Open on ${PROVIDER_NAMES[album.provider]}`} />
           </>
         )}
@@ -123,7 +107,7 @@ export function CatalogAlbumView({ provider, id }: { provider: ProviderId; id: s
       />
       <MusicSection title="Tracklist">
         {tracks.length > 0 ? (
-          <CatalogTrackList tracks={tracks} columns={{}} numbered presentation="music" />
+          <CatalogTrackList context={context} tracks={tracks} columns={{}} numbered presentation="music" />
         ) : <EmptyState icon={Disc3} title="No tracks available" />}
       </MusicSection>
     </PageScroll>

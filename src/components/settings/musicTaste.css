@@ -1,0 +1,82 @@
+.taste-dialog.app-modal { width: min(44rem, calc(100% - 1.5rem)); }
+.taste-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+  padding: clamp(16px, 3vw, 32px);
+  height: min(41rem, 90vh);
+  min-height: 22rem;
+}
+.taste-editor header, .taste-editor ol, .taste-editor footer, .taste-choices {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+}
+.taste-editor ol { flex: 1; margin-left: .75rem; }
+.taste-editor li { flex: 1; }
+.taste-editor li button {
+  width: 100%;
+  color: var(--color-fg-dim);
+  border-bottom: 3px solid var(--color-line);
+  padding-block: .4rem;
+  font-size: .82rem;
+}
+.taste-editor li[aria-current] button {
+  border-color: var(--color-accent);
+  color: var(--color-fg);
+  font-weight: 650;
+}
+.taste-editor li button:disabled { opacity: .7; }
+.taste-editor h2 { font: 690 clamp(1.6rem, 3.2vw, 2.4rem)/1.12 var(--font-display); letter-spacing: -.04em; outline: none; }
+.taste-editor p, .taste-artists small, .taste-review dt { color: var(--color-fg-dim); font-size: .86rem; }
+.taste-body {
+  flex: 1;
+  display: grid;
+  align-content: start;
+  gap: .9rem;
+  padding: .3rem;
+  margin: -.3rem;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.taste-search { position: relative; }
+.taste-search svg { position: absolute; left: .85rem; top: 50%; translate: 0 -50%; color: var(--color-fg-dim); }
+.taste-dialog .taste-search input { width: 100%; padding-left: 2.5rem; height: 2.7rem; }
+.taste-choices { flex-wrap: wrap; }
+.taste-body button {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  background: var(--control-fill);
+  font-size: .9rem;
+  min-height: 2.25rem;
+  border-radius: var(--radius-control);
+  padding: .35rem .75rem;
+  text-align: left;
+}
+.taste-choices button { border-radius: 2rem; }
+.taste-body button:hover { background: var(--color-hover); }
+.taste-body button[aria-pressed=true] {
+  background: var(--active-fill);
+  box-shadow: var(--active-ring);
+  color: var(--color-accent-strong);
+}
+.taste-artists { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); gap: .6rem; }
+.taste-artists button { min-width: 0; gap: .8rem; padding: .6rem; }
+.taste-photo { width: 3rem; height: 3rem; flex: none; border-radius: 50%; overflow: hidden; }
+.taste-artists button > span { flex: 1; min-width: 0; }
+.taste-artists :is(strong, small) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.taste-artists small { margin-top: 2px; font-size: .8rem; }
+.taste-direction { display: grid; grid-template-columns: .9fr repeat(3, 1fr); align-items: center; gap: .35rem; font-size: .9rem; }
+.taste-direction button { justify-content: center; padding-inline: .3rem; }
+.taste-review { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .8rem 1.4rem; margin-block: 1rem; font-size: .95rem; }
+.taste-review dd { overflow-wrap: anywhere; font-weight: 540; }
+.taste-editor footer { flex-wrap: wrap; }
+.taste-editor footer button:first-child { margin-right: auto; }
+@media (max-width: 550px) {
+  .taste-editor header > svg { display: none; }
+  .taste-editor ol { margin: 0; }
+  .taste-direction { grid-template-columns: repeat(3, 1fr); }
+  .taste-direction strong { grid-column: 1/-1; }
+  .taste-direction button, .taste-editor footer button { font-size: .78rem; padding-inline: .4rem; }
+}

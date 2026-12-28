@@ -1,10 +1,9 @@
-import type { CatalogTrack } from "@/types/catalog";
+import type { AlbumDetail, CatalogTrack } from "@/types/catalog";
 import type { Track } from "@/types/music";
 import { usePlayerStore } from "@/store/playerStore";
 import { assetUrl } from "@/utils/assets";
-import { artworkLogWrite } from "@/services/perfApi";
 import { releaseYear } from "@/utils/format";
-import type { PlayerTrack } from "./types";
+import type { PlaybackContext, PlayerTrack } from "./types";
 
 export function fromLocal(track: Track): PlayerTrack | null {
   if (!track.filePath) return null;
@@ -14,6 +13,7 @@ export function fromLocal(track: Track): PlayerTrack | null {
     artistName: track.artistName,
     albumTitle: track.albumTitle,
     year: track.year,
+    genre: track.genre,
     artworkSrc: track.artworkPath ? assetUrl(track.artworkPath) : null,
     durationMs: track.durationMs,
     source: { kind: "local", filePath: track.filePath },
@@ -30,10 +30,14 @@ export function isPlayable(track: CatalogTrack): boolean {
 export function fromCatalog(track: CatalogTrack): PlayerTrack | null {
   // Only complete tracks can be queued; anything else is simply not playable.
   if (track.playback.kind !== "full") return null;
-  artworkLogWrite(`playback.fromCatalog`, `key=${track.key} artworkUrl=${track.artworkUrl} => artworkSrc=${track.artworkUrl}`);
   return {
     id: track.key,
     title: track.title,
+    isrc: track.isrc,
+    musicbrainzId: track.musicbrainzId,
+    genre: track.genre,
+    bpm: track.bpm,
+    artistCredits: track.artistCredits,
     artistName: track.artistName,
     albumTitle: track.albumTitle,
     year: releaseYear(track.releaseDate),
@@ -61,16 +65,34 @@ export function localQueue(tracks: Track[]): PlayerTrack[] {
   return tracks.map(fromLocal).filter((t): t is PlayerTrack => t !== null);
 }
 
+// Some releases only supply credits and artwork once, at album level.
+export function albumTracks(data: AlbumDetail): CatalogTrack[] {
+  const { album } = data;
+  return data.tracks.map((track) => ({
+    ...track,
+    ...(!track.artistName && !track.artistCredits?.length && !track.artistRef && {
+      artistName: album.artistName ?? album.artistCredits?.map((credit) => credit.text).join("") ?? null,
+      artistRef: album.artistRef,
+      artistCredits: album.artistCredits,
+    }),
+    albumTitle: track.albumTitle ?? album.title,
+    albumRef: track.albumRef ?? { provider: album.provider, id: album.providerId },
+    artworkUrl: track.artworkUrl ?? album.artworkUrl,
+    releaseDate: track.releaseDate ?? album.releaseDate,
+  }));
+}
+
 export function catalogQueue(tracks: CatalogTrack[]): PlayerTrack[] {
   return tracks.map(fromCatalog).filter((t): t is PlayerTrack => t !== null);
 }
 
 /** Plays a list of local tracks starting at `index` (tracks without a file are skipped). */
-export function playLocalTracks(tracks: Track[], index: number) {
+export function playLocalTracks(tracks: Track[], index: number, context?: PlaybackContext) {
   const queue = localQueue(tracks);
   if (!tracks[index]?.filePath) return;
   const start = tracks.slice(0, index).filter((item) => item.filePath).length;
-  if (start < queue.length) usePlayerStore.getState().playQueue(queue, start);
+  if (context) usePlayerStore.getState().playQueue(queue, start, { context });
+  else usePlayerStore.getState().playQueue(queue, start);
 }
 
 /** Plays a single catalog track in a fresh queue, then lets autoplay fill in recommendations. */
@@ -78,7 +100,4 @@ export function playSingleTrack(track: CatalogTrack) {
   const playerTrack = fromCatalog(track);
   if (!playerTrack) return;
   usePlayerStore.getState().playQueue([playerTrack], 0);
-  // Always try to extend the queue with recommendations, even if startCurrent
-  // fails (e.g. engine unavailable). Keeps the queue non-empty while playing.
-  void usePlayerStore.getState().ensureQueueHasTracks();
 }

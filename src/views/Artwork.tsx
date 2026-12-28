@@ -3,7 +3,7 @@ import { Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume2, 
 import { Artwork } from "@/components/ui/Artwork";
 import { EntityLink } from "@/components/library/EntityLink";
 import { SoundcloudAttribution } from "@/components/catalog/badges";
-import { UNKNOWN_ARTIST } from "@/library/search";
+import { formatTrackArtists } from "@/utils/trackArtists";
 import { currentTrack, usePlayerStore, useProgressStore } from "@/store/playerStore";
 import { cn } from "@/utils/cn";
 import { formatDuration } from "@/utils/format";
@@ -97,7 +97,7 @@ export function NowPlayingView() {
                 <>
                   <div className="text-2xl font-bold text-fg truncate">{track.title}</div>
                   <div className="flex items-center justify-center gap-2 text-fg-dim">
-                    <EntityLink route={track.artistRoute}>{track.artistName ?? UNKNOWN_ARTIST}</EntityLink>
+                    <EntityLink route={track.artistRoute}>{formatTrackArtists(track)}</EntityLink>
                     {track?.source.kind === "catalog" && track.source.provider === "soundcloud" && <SoundcloudAttribution href={track.externalUrl} className="shrink-0" />}
                   </div>
                   <div className="mt-4 flex items-center gap-4">

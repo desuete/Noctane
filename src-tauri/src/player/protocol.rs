@@ -29,6 +29,7 @@ pub enum Event {
         error: Option<String>,
     },
     PlaybackRestart,
+    AudioMetadata(String),
     LogMessage(String),
     Other(String),
 }
@@ -67,6 +68,10 @@ pub fn parse_line(line: &str) -> Option<Incoming> {
                 .map(str::to_string),
         },
         "playback-restart" => Event::PlaybackRestart,
+        "log-message" if v["level"] == "v" && v["prefix"] == "ffmpeg" => {
+            Event::AudioMetadata(v.get("text")?.as_str()?.to_owned())
+        }
+        "log-message" if v["level"] == "info" => return None,
         "log-message" => Event::LogMessage(v.get("text")?.as_str()?.to_owned()),
         other => Event::Other(other.to_string()),
     }))

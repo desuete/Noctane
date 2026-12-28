@@ -8,6 +8,7 @@ mod commands;
 mod db;
 mod discord;
 mod error;
+mod lyrics;
 mod models;
 mod perf_logging;
 mod player;
@@ -169,6 +170,10 @@ pub fn run() {
                 .user_agent("Noctane/0.1.0")
                 .build()
                 .map_err(|e| AppError::Provider(format!("HTTP client: {e}")))?;
+            app.manage(lyrics::commands::LyricsState::new(
+                database_for_config.clone(),
+                http_client.clone(),
+            ));
             let config = ProviderConfig::load(database_for_config.clone(), Arc::new(KeyringStore));
             app.manage(auth::build_auth(http_client, config));
             app.manage(auth::AuthPending::default());
@@ -216,6 +221,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             settings::settings_library_folders,
+            settings::settings_music_taste,
+            settings::settings_set_music_taste,
             settings::settings_set_library_folders,
             settings::settings_desktop,
             settings::settings_set_window,
@@ -243,6 +250,7 @@ pub fn run() {
             commands::save_playlist,
             commands::edit_playlist_tracks,
             commands::get_track_lyrics,
+            lyrics::commands::lyrics_get,
             commands::import_paths,
             catalog::commands::catalog_providers,
             catalog::commands::catalog_home,
@@ -354,6 +362,9 @@ pub fn run() {
                         if let Some(player) = handle.try_state::<player::Player>() {
                             // Delegates to Player::shutdown() (engine shutdown first, then bounded tracker shutdown).
                             player.shutdown().await;
+                        }
+                        if let Some(lyrics) = handle.try_state::<lyrics::commands::LyricsState>() {
+                            lyrics.shutdown().await;
                         }
                     });
                 }));

@@ -22,7 +22,7 @@ interface Props {
   src?: string | null;
   kind: ArtworkKind;
   className?: string;
-  glow?: boolean;
+  onImage?: (image: HTMLImageElement | null) => void;
 }
 
 interface ArtworkState {
@@ -31,7 +31,7 @@ interface ArtworkState {
   loading: boolean;
 }
 
-export function Artwork({ path, src: urlProp, kind, className, glow }: Props) {
+export function Artwork({ path, src: urlProp, kind, className, onImage }: Props) {
   const Icon = PLACEHOLDER_ICONS[kind];
 
   const assetSource = urlProp && /^(?:asset:\/\/localhost\/|https?:\/\/asset\.localhost\/)/i.test(urlProp) ? urlProp : null;
@@ -171,12 +171,14 @@ export function Artwork({ path, src: urlProp, kind, className, glow }: Props) {
     }
   }, [localDisplayUrl, remoteSource, loadImage]);
 
+  useEffect(() => {
+    if (!initialDisplayUrl || state.failed) onImage?.(null);
+  }, [initialDisplayUrl, state.failed, onImage]);
+
   const showImage = state.loaded && !state.failed;
-  const glowSrc = glow && showImage ? resolvedSource : null;
 
   return (
-    <div className={cn("flex shrink-0 items-center justify-center overflow-hidden bg-elevated text-fg-faint", kind === "artist" ? "rounded-full" : "rounded-media", className)} data-artwork-glow={glowSrc ? "" : undefined}>
-      {glowSrc && <span className="artwork-glow" aria-hidden="true" style={{ backgroundImage: `url(${JSON.stringify(glowSrc)})` }} />}
+    <div className={cn("flex shrink-0 items-center justify-center overflow-hidden bg-elevated text-fg-faint", kind === "artist" ? "rounded-full" : "rounded-media", className)}>
       {showImage ? (
         <img
           ref={imgRef}
@@ -187,10 +189,12 @@ export function Artwork({ path, src: urlProp, kind, className, glow }: Props) {
           draggable={false}
           onLoad={(e) => {
             const el = e.currentTarget;
+            onImage?.(el);
             artworkLogWrite(`artwork.img_onload`, `url=${el.src} currentSrc=${el.currentSrc} naturalWidth=${el.naturalWidth} naturalHeight=${el.naturalHeight}`);
           }}
           onError={(e) => {
             const el = e.currentTarget;
+            onImage?.(null);
             artworkLogWrite(`artwork.img_onerror`, `url=${el.src} currentSrc=${el.currentSrc} naturalWidth=${el.naturalWidth} naturalHeight=${el.naturalHeight}`);
           }}
           className="artwork-image h-full w-full object-cover"

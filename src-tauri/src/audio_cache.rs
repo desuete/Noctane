@@ -709,7 +709,9 @@ pub(crate) fn get_entry_variant(
 ) -> AppResult<Option<AudioCacheEntry>> {
     db.with(|conn| {
         conn.query_row(
-            &format!("{ENTRY_SELECT} WHERE provider = ?1 AND provider_track_id = ?2 AND quality = ?3"),
+            &format!(
+                "{ENTRY_SELECT} WHERE provider = ?1 AND provider_track_id = ?2 AND quality = ?3"
+            ),
             params![provider, provider_track_id, quality],
             row_to_entry,
         )
@@ -767,7 +769,12 @@ pub fn touch_last_accessed(db: &Db, provider: &str, provider_track_id: &str) -> 
     touch_variant(db, provider, provider_track_id, "legacy")
 }
 
-pub(crate) fn touch_variant(db: &Db, provider: &str, provider_track_id: &str, quality: &str) -> AppResult<bool> {
+pub(crate) fn touch_variant(
+    db: &Db,
+    provider: &str,
+    provider_track_id: &str,
+    quality: &str,
+) -> AppResult<bool> {
     let now = now_unix();
     db.with(|conn| {
         let n = conn.execute(
@@ -789,7 +796,14 @@ pub fn remove_entry(
     provider_track_id: &str,
     active_registry: Option<&ActiveUseRegistry>,
 ) -> AppResult<bool> {
-    remove_variant(db, paths, provider, provider_track_id, "legacy", active_registry)
+    remove_variant(
+        db,
+        paths,
+        provider,
+        provider_track_id,
+        "legacy",
+        active_registry,
+    )
 }
 
 pub(crate) fn remove_variant(
@@ -845,11 +859,8 @@ pub(crate) fn remove_variant(
         Ok(true) => Ok(true),
         Ok(false) | Err(_) => {
             // Blob removed but DB index not deleted: quarantine so a missing blob is not treated as Ready.
-            let _ = quarantine_entry_after_blob_removed(
-                db,
-                entry.id,
-                "blob_removed_db_delete_failed",
-            );
+            let _ =
+                quarantine_entry_after_blob_removed(db, entry.id, "blob_removed_db_delete_failed");
             Ok(false)
         }
     }
@@ -995,7 +1006,9 @@ pub fn list_eviction_candidates(
                 return false;
             }
             let key = (e.provider.clone(), e.provider_track_id.clone());
-            if protected_provider_tracks.contains(&key) || inflight.contains(&(key.0, key.1, e.quality.clone())) {
+            if protected_provider_tracks.contains(&key)
+                || inflight.contains(&(key.0, key.1, e.quality.clone()))
+            {
                 return false;
             }
             let p = PathBuf::from(&e.file_path);
@@ -1042,11 +1055,7 @@ pub(crate) enum EvictAttemptOutcome {
 /// could not be deleted: mark the entry non-Ready so it is never treated as a valid/playable/
 /// accounted Ready cache entry. Uses existing state semantics; startup reconciliation can
 /// re-evaluate/repair quarantined records.
-fn quarantine_entry_after_blob_removed(
-    db: &Db,
-    id: i64,
-    reason: &str,
-) -> bool {
+fn quarantine_entry_after_blob_removed(db: &Db, id: i64, reason: &str) -> bool {
     let now = now_unix();
     db.with(|conn| {
         conn.execute(
@@ -1138,11 +1147,8 @@ fn try_evict_entry_detailed(
         Ok(false) | Err(_) => {
             // Blob is already removed/missing but DB index was not deleted: quarantine to ensure the
             // missing blob is never treated as a valid Ready entry. Not reported as removed.
-            let _ = quarantine_entry_after_blob_removed(
-                db,
-                entry.id,
-                "blob_removed_db_delete_failed",
-            );
+            let _ =
+                quarantine_entry_after_blob_removed(db, entry.id, "blob_removed_db_delete_failed");
             Ok(EvictAttemptOutcome::Failed)
         }
     }
@@ -3349,7 +3355,14 @@ mod tests {
         // 1. Orphan partials
         let orphan = paths.partial.join("interrupted.part");
         fs::write(&orphan, b"partial").unwrap();
-        let interrupted = new_entry("yt", "interrupted", &orphan, 7, AudioCacheState::Partial, false);
+        let interrupted = new_entry(
+            "yt",
+            "interrupted",
+            &orphan,
+            7,
+            AudioCacheState::Partial,
+            false,
+        );
         record_entry(&db, &paths, &interrupted).unwrap();
         // 2. Ready entry with missing file
         let missing_path = build_final_path(&paths, "yt", "missing", "webm").unwrap();
@@ -3410,7 +3423,10 @@ mod tests {
         assert_eq!(report.missing_ready_files, 1);
         assert_eq!(report.size_mismatch_records, 1);
         assert_eq!(report.quarantined_records, 3);
-        assert_eq!(get_entry(&db, "yt", "interrupted").unwrap().unwrap().state, AudioCacheState::Quarantined);
+        assert_eq!(
+            get_entry(&db, "yt", "interrupted").unwrap().unwrap().state,
+            AudioCacheState::Quarantined
+        );
         // Valid entry must remain playable
         assert!(
             get_playable_ready_entry(&db, &paths, "yt", "valid")

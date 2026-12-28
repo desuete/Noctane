@@ -1,7 +1,7 @@
 import { memo, useState } from "react";
 import { AudioLines, Play } from "lucide-react";
 import { fromLocal } from "@/playback/sources";
-import { UNKNOWN_ARTIST } from "@/library/search";
+import { formatTrackArtists } from "@/utils/trackArtists";
 import { useSelectionStore } from "@/store/selectionStore";
 import { currentTrack, usePlayerStore } from "@/store/playerStore";
 import { cn } from "@/utils/cn";
@@ -36,6 +36,7 @@ export const TrackRow = memo(function TrackRow({ track, onRemove, columns, index
   const playing = usePlayerStore((s) => currentTrack(s)?.id === `local:${track.id}`);
   const select = useSelectionStore.getState().select;
 
+  const artist = formatTrackArtists(track);
   const artistLink = track.artistId !== null ? ({ page: "artist", id: track.artistId } as const) : null;
   const albumLink = track.albumId !== null ? ({ page: "album", id: track.albumId } as const) : null;
 
@@ -91,7 +92,7 @@ export const TrackRow = memo(function TrackRow({ track, onRemove, columns, index
           {/* Without an artist column the artist moves under the title. */}
           {!columns.artist && columns.artistSubtitle !== false && (
             <EntityLink route={artistLink} className={cn("block max-w-full text-xs", presentation && "music-track-meta")}>
-              {track.artistName ?? UNKNOWN_ARTIST}
+              {artist}
             </EntityLink>
           )}
         </div>
@@ -99,7 +100,7 @@ export const TrackRow = memo(function TrackRow({ track, onRemove, columns, index
 
       {columns.artist && (
         <div className="flex min-w-0">
-          <EntityLink route={artistLink}>{track.artistName ?? UNKNOWN_ARTIST}</EntityLink>
+          <EntityLink route={artistLink}>{artist}</EntityLink>
         </div>
       )}
 
@@ -130,7 +131,7 @@ export const TrackRow = memo(function TrackRow({ track, onRemove, columns, index
           kind="track"
           id={`local:${track.id}`}
           title={track.title}
-          sub={track.artistName ?? UNKNOWN_ARTIST}
+          sub={artist}
           artworkUrl={track.artworkPath}
           className={presentation ? "music-track-share" : "ml-2"}
         />

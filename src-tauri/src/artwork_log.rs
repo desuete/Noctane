@@ -46,7 +46,9 @@ impl ArtworkLog {
 
     /// Write one entry to the log file with a timestamp. Rotates if needed.
     pub fn log(&self, stage: &str, details: &str) {
-        if !crate::settings::log_event(true, stage) { return; }
+        if !crate::settings::log_event(true, stage) {
+            return;
+        }
         let dt: DateTime<Utc> = SystemTime::now().into();
         let timestamp = dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         let line = format!("{}|{}|{}\n", timestamp, stage, details);
@@ -162,6 +164,8 @@ pub fn artwork_log_open(app: tauri::AppHandle) -> Result<String, String> {
     use tauri_plugin_opener::OpenerExt;
     let logger = get().ok_or("Log file is unavailable.")?;
     let path = logger.log_path().to_string_lossy().to_string();
-    app.opener().open_path(&path, None::<&str>).map_err(|error| error.to_string())?;
+    app.opener()
+        .open_path(&path, None::<&str>)
+        .map_err(|error| error.to_string())?;
     Ok(path)
 }

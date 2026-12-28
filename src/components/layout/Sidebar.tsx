@@ -1,6 +1,6 @@
 import { NoctaneMark } from "@/components/ui/NoctaneMark";
 import { useEffect, useId, useRef, useState, type ComponentPropsWithoutRef, type ReactNode } from "react";
-import { FolderPlus, Heart, Home, Inbox, LibraryBig, ListMusic, Loader2, PanelLeftClose, PanelLeftOpen, Search, Settings, UserRound } from "lucide-react";
+import { ChevronDown, FolderPlus, Heart, Home, Inbox, LibraryBig, ListMusic, Loader2, PanelLeftClose, Search, Settings, UserRound } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { Artwork } from "@/components/ui/Artwork";
 import { useImportStore } from "@/store/importStore";
@@ -119,6 +119,8 @@ function PlaylistShortcuts({ currentId, onNavigate }: { currentId?: number; onNa
 
 function ProfileButton({ active, onNavigate }: { active: SectionId; onNavigate?: () => void }) {
   const displayName = useAuthStore((s) => s.user && (s.user.name?.trim() || s.user.username || "Noctane profile"));
+  const avatar = useAuthStore((s) => s.user?.avatarUrl);
+  const [failedAvatar, setFailedAvatar] = useState<string>();
   const initials = displayName?.split(/\s+/).slice(0, 2).map((part) => Array.from(part)[0]).join("").toUpperCase();
 
   return (
@@ -128,7 +130,12 @@ function ProfileButton({ active, onNavigate }: { active: SectionId; onNavigate?:
       active={active === "profile" || active === "settings"}
       icon={(
         <span className="sidebar-profile" aria-hidden="true">
-          <span className="sidebar-avatar">{initials || <UserRound size={15} />}</span>
+          <span className="sidebar-avatar">
+            {avatar && avatar !== failedAvatar
+              ? <img src={avatar} alt="" width={46} height={46} referrerPolicy="no-referrer" onError={() => setFailedAvatar(avatar)} />
+              : initials || <UserRound size={15} />}
+          </span>
+          <ChevronDown className="sidebar-profile-chevron" size={14} />
           <span className="sidebar-account-name">{displayName || "Local profile"}</span>
         </span>
       )}
@@ -149,22 +156,20 @@ function ProfileButton({ active, onNavigate }: { active: SectionId; onNavigate?:
 }
 
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
-  const [collapsed, setCollapsed] = useState(false);
-  const Toggle = collapsed ? PanelLeftOpen : PanelLeftClose;
-  const toggleLabel = collapsed ? "Expand sidebar" : "Collapse sidebar";
   const route = useRoute();
-  const active = route.page === "songs" || route.page === "artists" || route.page === "albums" || route.page === "artist" || route.page === "album"
-    ? "library"
-    : sectionOf(route);
+  const [collapsed, setCollapsed] = useState(true);
+  const toggleLabel = collapsed ? "Expand sidebar" : "Collapse sidebar";
+  const section = sectionOf(route);
+  const active = section === "songs" || section === "artists" || section === "albums" ? "library" : section;
 
   return (
     <aside className="app-sidebar" data-collapsed={collapsed || undefined}>
       <div className="sidebar-identity" data-tauri-drag-region>
-        <NoctaneMark className="sidebar-brand" />
+        {!collapsed && <NoctaneMark className="sidebar-brand" />}
         <span className="sidebar-wordmark" translate="no">Noctane</span>
         <button type="button" className="topbar-arrow sidebar-toggle" title={toggleLabel} aria-label={toggleLabel}
           aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)}>
-          <Toggle size={17} aria-hidden="true" />
+          {collapsed ? <NoctaneMark className="sidebar-brand" /> : <PanelLeftClose size={17} aria-hidden="true" />}
         </button>
       </div>
 
@@ -194,10 +199,6 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         </div>
         <div className="sidebar-profile-row">
           <ProfileButton active={active} onNavigate={onNavigate} />
-          <button type="button" className="topbar-arrow" aria-label="Open settings" title="Settings" onClick={() => {
-            navigate({ page: "settings" });
-            onNavigate?.();
-          }}><Settings size={19} aria-hidden="true" /></button>
         </div>
       </div>
     </aside>

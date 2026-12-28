@@ -230,14 +230,7 @@ html[data-density="comfortable"] {
   font-size: 16px;
 }
 
-.lovable-profile { overflow: hidden; background: transparent; }
-.lovable-profile > .relative.h-36 { height: clamp(170px, 22vh, 250px); background: var(--color-surface); border-bottom: 1px solid var(--color-line); }
-.lovable-profile > .relative.z-10 { margin-top: -76px; }
-.lovable-profile h1 { font-size: clamp(34px,4vw,54px); letter-spacing: -.04em; }
-.lovable-profile .glass-panel { border-color: var(--color-line); background: var(--color-elevated); }
 .lovable-settings .glass-panel { background: var(--color-elevated); border-color: var(--color-line); }
-.lovable-profile button[aria-current="page"], .lovable-profile button.bg-accent\/10 { background: var(--color-selected); border-color: var(--color-line); color: var(--color-fg); }
-.lovable-auth.auth-has-titlebar { top: 36px; }
 
 html[data-reduce-motion] { --artwork-hover-scale: 1; --press-scale: 1; --slider-hover-scale: 1; }
 @media (prefers-reduced-motion: reduce) {

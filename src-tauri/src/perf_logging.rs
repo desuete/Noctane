@@ -64,7 +64,9 @@ impl PerfLogger {
 
     /// Write one entry to the log file. Rotates if the file exceeds MAX_LOG_SIZE.
     pub fn log(&self, entry: PerfEntry) {
-        if !crate::settings::log_event(false, &entry.event) { return; }
+        if !crate::settings::log_event(false, &entry.event) {
+            return;
+        }
         let dt: DateTime<Utc> = SystemTime::now().into();
         let timestamp = dt.format("%Y-%m-%d %H:%M:%S%.3f").to_string();
         let elapsed_ms = self.start_time.elapsed().as_millis() as u64;
@@ -190,7 +192,9 @@ pub fn perf_log_open_folder(app: tauri::AppHandle) -> Result<String, String> {
     use tauri_plugin_opener::OpenerExt;
     let logger = get().ok_or("Log file is unavailable.")?;
     let path = logger.log_dir().to_string_lossy().to_string();
-    app.opener().open_path(&path, None::<&str>).map_err(|error| error.to_string())?;
+    app.opener()
+        .open_path(&path, None::<&str>)
+        .map_err(|error| error.to_string())?;
     Ok(path)
 }
 
@@ -226,63 +230,30 @@ pub fn perf_log_export() -> Result<String, String> {
             }
         }
 
-        // Find the last 3 playback attempts: events whose event name contains "play"
-        // (e.g. "playback.play_started", "playback.play_completed") but not prefetch events.
-        let playback_indices: Vec<usize> = entries
+        let attempts: Vec<_> = entries
             .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                let ev = &e.4;
-                ev.contains("play") && !ev.contains("prefetch")
+            .rev()
+            .filter(|entry| {
+                matches!(
+                    entry.4.as_str(),
+                    "playback.command_started"
+                        | "playback.html_playing"
+                        | "playback.selection_rejected"
+                )
             })
-            .map(|(i, _)| i)
+            .take(3)
             .collect();
-
-        let last_3_playbacks: Vec<usize> = playback_events_last_n(&playback_indices, 3);
-
-        // Collect op_ids from those playback events
-        let playback_op_ids: std::collections::HashSet<String> = last_3_playbacks
+        let video_ids: Vec<_> = attempts
             .iter()
-            .filter_map(|i| {
-                let op_id = entries[*i].2.clone();
-                if op_id.is_empty() {
-                    None
-                } else {
-                    Some(op_id)
-                }
-            })
+            .filter_map(|entry| extract_video_id(&entry.5))
             .collect();
-
-        // Extract video_ids from details of all events (not just playback events)
-        let mut video_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for entry in &entries {
-            if let Some(vid) = extract_video_id(&entry.5) {
-                video_ids.insert(vid);
-            }
-        }
-
-        // Select relevant entries:
-        // 1. The playback events themselves
-        // 2. All events with matching op_ids
-        // 3. All events mentioning any of the video_ids
-        let mut selected: std::collections::HashSet<usize> = std::collections::HashSet::new();
-        for i in &last_3_playbacks {
-            selected.insert(*i);
-        }
-        for (i, entry) in entries.iter().enumerate() {
-            if playback_op_ids.contains(&entry.2) {
-                selected.insert(i);
-            }
-            for vid in &video_ids {
-                if entry.5.contains(&format!("video_id={vid}")) {
-                    selected.insert(i);
-                }
-            }
-        }
-
-        // Sort selected indices to preserve original chronological order
-        let mut selected_sorted: Vec<usize> = selected.into_iter().collect();
-        selected_sorted.sort();
+        let selected = entries.iter().filter(|entry| {
+            attempts.iter().any(|attempt| attempt.2 == entry.2)
+                || ((entry.4.starts_with("yt-dlp ")
+                    || entry.4.starts_with("prefetch ")
+                    || entry.4.starts_with("ytm.prefetch"))
+                    && extract_video_id(&entry.5).is_some_and(|id| video_ids.contains(&id)))
+        });
 
         // Build output, limit to 100 KB
         const MAX_BYTES: usize = 100 * 1024;
@@ -290,19 +261,25 @@ pub fn perf_log_export() -> Result<String, String> {
         out.push_str("=== Noctane Playback Diagnostics (Compact) ===\n");
         out.push_str("Last 3 playback attempts with correlated events\n\n");
 
+        // Frequent repeats can have more than 100 KB of older prefetch history.
+        let mut lines = Vec::new();
         let mut bytes_written = out.len();
-        for i in selected_sorted {
-            let entry = &entries[i];
+        for entry in selected.rev() {
+            if entry.4 == "playback.track_started" || entry.5.contains("error=") {
+                continue; // Older builds included track metadata and raw provider errors.
+            }
             let line = format!(
                 "{}|{}|{}|{}|{}|{}\n",
                 entry.0, entry.1, entry.2, entry.3, entry.4, entry.5
             );
             if bytes_written + line.len() > MAX_BYTES {
-                out.push_str("\n[... truncated to 100 KB ...]\n");
                 break;
             }
-            out.push_str(&line);
             bytes_written += line.len();
+            lines.push(line);
+        }
+        for line in lines.iter().rev() {
+            out.push_str(line);
         }
 
         std::fs::write(&export_path, out)
@@ -312,12 +289,6 @@ pub fn perf_log_export() -> Result<String, String> {
     } else {
         Err("performance logger not initialized".into())
     }
-}
-
-/// Return the last n indices from a sorted vec.
-fn playback_events_last_n(indices: &[usize], n: usize) -> Vec<usize> {
-    let start = indices.len().saturating_sub(n);
-    indices[start..].to_vec()
 }
 
 /// Extract a YouTube video ID from a details string like "video_id=abc123 def=456".

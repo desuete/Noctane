@@ -3,6 +3,10 @@ import { supabaseApi } from "@/services/supabaseApi";
 import { toast } from "@/services/toast";
 import type { AccountProvider, SessionStatus, SupabaseStatusResponse } from "@/types/auth";
 import { useNavigationStore } from "./navigationStore";
+import { offerTasteSetup } from "./tasteStore";
+
+const DISCORD_START = "noctane.discord-start";
+let discordStart = 0;
 
 interface AuthState {
   initialized: boolean;
@@ -99,6 +103,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const result = await supabaseApi.signUp(email, password, name);
       // A confirmed deep link can complete while the form is submitting.
       if (get().user !== user) return;
+      offerTasteSetup(result.user_id);
       if (result.connected && result.profile) {
         get().applyStatus(result.profile);
         return;
@@ -183,6 +188,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const session = email?.session ?? progress.session;
       if (session) {
         if (progress.session) set({ discordError: null });
+        try { discordStart ||= Number(localStorage.getItem(DISCORD_START)); } catch { /* Session-only fallback. */ }
+        if (email?.session || (discordStart && Date.parse(session.created_at ?? "") >= discordStart)) {
+          offerTasteSetup(session.user_id);
+        }
+        discordStart = 0;
+        try { localStorage.removeItem(DISCORD_START); } catch { /* Session-only fallback. */ }
         get().applyStatus(session);
         const { history, index, back } = useNavigationStore.getState();
         if (history[index].page === "auth") back();
@@ -199,6 +210,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     if (loading || discordWorking || discordPendingUntil) return;
     set({ discordWorking: true, discordError: null });
     try {
+      discordStart = Date.now();
+      try { localStorage.setItem(DISCORD_START, String(discordStart)); } catch { /* Session-only fallback. */ }
       await supabaseApi.signInWithDiscord();
     } catch (error) {
       set({ discordError: error instanceof Error ? error.message : String(error) });

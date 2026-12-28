@@ -61,7 +61,7 @@ export function VirtualTrackList({ tracks, sort, onSort, presentation, label }: 
               columns={LIBRARY_COLUMNS}
               height={ROW_HEIGHT}
               presentation={presentation}
-              onPlay={() => playLocalTracks(tracks, start + i)}
+              onPlay={() => playLocalTracks([track], 0)}
             />
           ))}
         </div>

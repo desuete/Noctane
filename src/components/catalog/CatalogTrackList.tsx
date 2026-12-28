@@ -2,7 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Clock } from "lucide-react";
 import { musicTrackGrid } from "@/components/ui/musicTrackGrid";
 import { cn } from "@/utils/cn";
-import { prefetchVisibleYtDlpTracks } from "@/store/playerStore";
+import { prefetchVisibleYtDlpTracks, usePlayerStore } from "@/store/playerStore";
+import type { PlaybackContext } from "@/playback/types";
+import { catalogQueue, isPlayable } from "@/playback/sources";
 import type { CatalogTrack } from "@/types/catalog";
 import { CatalogTrackRow, catalogGrid, type CatalogColumns } from "./CatalogTrackRow";
 
@@ -11,6 +13,7 @@ const OVERSCAN = 8;
 
 interface Props {
   tracks: CatalogTrack[];
+  context?: PlaybackContext;
   columns?: CatalogColumns;
   /** Numbers rows by their position in the list. */
   numbered?: boolean;
@@ -20,7 +23,7 @@ interface Props {
 
 /** Virtualized track listing for online music. Only renders rows in the viewport,
  *  so large result lists (50+ tracks) stay fast to load and scroll. */
-export function CatalogTrackList({ tracks, columns = { artist: true, album: true }, numbered, presentation, hideTitleOnlyHeader }: Props) {
+export function CatalogTrackList({ tracks, context, columns = { artist: true, album: true }, numbered, presentation, hideTitleOnlyHeader }: Props) {
   const cols = useMemo(() => ({
     artist: columns.artist,
     index: numbered,
@@ -96,7 +99,11 @@ export function CatalogTrackList({ tracks, columns = { artist: true, album: true
           <div style={{ transform: `translateY(${start * ROW_HEIGHT}px)` }}>
             {visible.map((track, i) => (
               <CatalogTrackRow
-                key={track.key}
+                key={`${track.key}:${start + i}`}
+                onPlay={context && (() => {
+                  const before = tracks.slice(0, start + i).filter(isPlayable).length;
+                  usePlayerStore.getState().playQueue(catalogQueue(tracks), before, { context });
+                })}
                 track={track}
                 columns={cols}
                 presentation={presentation}

@@ -236,7 +236,9 @@ pub fn save_playlist(
     let name = name.trim();
     let description = description.trim();
     if name.is_empty() || name.chars().count() > 120 || description.chars().count() > 500 {
-        return Err(AppError::Database("Check the playlist name and description.".into()));
+        return Err(AppError::Database(
+            "Check the playlist name and description.".into(),
+        ));
     }
     if let Some(id) = id {
         if conn.execute(
@@ -277,7 +279,10 @@ pub fn edit_playlist_tracks(
     if tx.changes() == 0 {
         return Err(AppError::NotFound("Playlist entry".into()));
     }
-    tx.execute("UPDATE playlists SET updated_at = unixepoch() WHERE id = ?1", [playlist_id])?;
+    tx.execute(
+        "UPDATE playlists SET updated_at = unixepoch() WHERE id = ?1",
+        [playlist_id],
+    )?;
     tx.commit()?;
     Ok(())
 }

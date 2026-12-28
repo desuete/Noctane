@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { DiscordSettings } from "@/types/catalog";
 
-type DiscordStatus = "Connected" | "DiscordNotRunning" | "ConnectionFailed" | "Disconnected";
+export type DiscordStatus = "Connected" | "DiscordNotRunning" | "ConnectionFailed" | "Disconnected";
 
 /** Discord Rich Presence commands. */
 export const discordApi = {
@@ -16,7 +16,7 @@ export const discordApi = {
   updatePresence: (activity: Record<string, unknown> | null) =>
     invoke<void>("discord_update_presence", { activity }),
 
-  /** Clear Discord presence (disconnect). */
+  /** Clear the activity without disconnecting. */
   clearPresence: () => invoke<void>("discord_clear_presence"),
 
   /** Check if Discord is connected. */

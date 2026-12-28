@@ -36,7 +36,11 @@ export interface DiagnosticsPreferences {
   logLevel: "errors" | "standard" | "verbose";
 }
 
+export const RELEASES_PAGE = "https://github.com/xlow12345/noctane-player-project/releases";
+
 export const settingsApi = {
+  musicTaste: (owner: string) => invoke<unknown>("settings_music_taste", { owner }),
+  saveMusicTaste: (owner: string, profile: object) => invoke<void>("settings_set_music_taste", { owner, profile }),
   folders: () => invoke<string[] | null>("settings_library_folders"),
   saveFolders: (paths: string[], migrate = false) => invoke<string[]>("settings_set_library_folders", { paths, migrate }),
   desktop: () => invoke<DesktopPreferences>("settings_desktop"),

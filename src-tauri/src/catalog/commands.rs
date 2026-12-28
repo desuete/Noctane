@@ -222,7 +222,11 @@ pub async fn catalog_playback(
     catalog: State<'_, Catalog>,
     provider: ProviderId,
     id: String,
+    rejected_url: Option<String>,
 ) -> AppResult<ResolvedPlayback> {
+    if let Some(rejected) = rejected_url {
+        catalog.reject_stream(provider, &id, &rejected);
+    }
     let resolved = catalog.playback(provider, &id).await?;
     if !resolved.headers.is_empty() {
         return Err(AppError::Provider(
@@ -260,6 +264,9 @@ pub async fn catalog_prefetch_yt_dlp(
     source: Option<String>,
 ) -> AppResult<crate::player::PrefetchDisposition> {
     catalog.require_enabled(ProviderId::YouTubeMusic)?;
+    if !crate::player::valid_video_id(&video_id) {
+        return Err(AppError::Provider("Invalid YouTube Music video ID".into()));
+    }
     let request_id_log = request_id.clone().unwrap_or_else(|| "-".to_string());
     let source_log = source.clone().unwrap_or_else(|| "unknown".to_string());
     if let Some(logger) = crate::perf_logging::get() {
@@ -285,13 +292,13 @@ pub async fn catalog_prefetch_yt_dlp(
                     "video_id={video_id} request_id={request_id_log} source={source_log} disposition={disposition:?}"
                 )),
             }),
-            Err(e) => logger.log(PerfEntry {
+            Err(_) => logger.log(PerfEntry {
                 op_id: request_id_log.clone(),
                 elapsed_ms: 0,
                 provider: Some("youtubemusic".to_string()),
                 event: "ytm.prefetch_command_failed".to_string(),
                 details: Some(format!(
-                    "video_id={video_id} request_id={request_id_log} source={source_log} error={e}"
+                    "video_id={video_id} request_id={request_id_log} source={source_log}"
                 )),
             }),
         }
@@ -327,27 +334,21 @@ pub async fn catalog_watch_next(
                     provider: Some(format!("{:?}", provider)),
                     event: "recommend.watchnext_response".to_string(),
                     details: Some(format!(
-                        "video_id={} status=ok http_status=200 raw_count={} parsed_count={} titles={}",
+                        "video_id={} status=ok parsed_count={}",
                         id,
                         tracks.len(),
-                        tracks.len(),
-                        tracks.iter().take(10).map(|t| t.title.as_str()).collect::<Vec<_>>().join(", ")
                     )),
                 });
             }
         }
-        Err(e) => {
+        Err(_) => {
             if let Some(logger) = crate::perf_logging::get() {
                 logger.log(PerfEntry {
                     op_id: op_id.clone(),
                     elapsed_ms: start.elapsed().as_millis(),
                     provider: Some(format!("{:?}", provider)),
                     event: "recommend.watchnext_response".to_string(),
-                    details: Some(format!(
-                        "video_id={} status=error error={}",
-                        id,
-                        e.message()
-                    )),
+                    details: Some(format!("video_id={id} status=error")),
                 });
             }
         }

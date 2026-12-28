@@ -4,7 +4,7 @@ import { downloadDir } from "@tauri-apps/api/path";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useSearchHistory } from "@/store/searchHistory";
 import { ImportMusicButton } from "./LibraryGate";
-import { Bell, Copy, ExternalLink, Info, Keyboard, LibraryBig, Palette, Shield, SlidersHorizontal, Headphones, Check, CircleAlert, Database, Disc3, Download, FolderOpen, KeyRound, Loader2, LogIn, LogOut, Music, PlugZap, RefreshCw, RotateCcw, Save, Search, Settings, User, Zap } from "lucide-react";
+import { Bell, Copy, ExternalLink, Info, Keyboard, LibraryBig, Palette, Shield, SlidersHorizontal, Headphones, Check, CircleAlert, Database, Download, FolderOpen, KeyRound, Loader2, LogIn, LogOut, Music, PlugZap, RefreshCw, RotateCcw, Search, Settings, User, Zap } from "lucide-react";
 import { AccountIdentity } from "@/components/ui/AccountIdentity";
 import { Button } from "@/components/ui/Button";
 import { NoctaneMark } from "@/components/ui/NoctaneMark";
@@ -15,22 +15,24 @@ import { cn } from "@/utils/cn";
 import { catalogApi } from "@/services/catalogApi";
 import { authApi } from "@/services/authApi";
 import { cacheApi, type CacheStatus, type ClearCacheResult, type EnforceCacheLimitResult } from "@/services/cacheApi";
-import { discordApi } from "@/services/discordApi";
+import { DiscordIcon } from "@/components/ui/DiscordIcon";
+import { discordApi, type DiscordStatus } from "@/services/discordApi";
 import { artworkLogOpen, perfLogExport, perfLogOpenFolder } from "@/services/perfApi";
-import { clearDiscordActivity, discordText, setDiscordSettings, syncDiscordPresence, refreshConnectionStatus } from "@/services/discordPresence";
+import { loadDiscordSettings, saveDiscordSettings, setPresenceCleared, useDiscordPresence } from "@/services/discordPresence";
 import { errorMessage, libraryApi, onScanProgress, pickMusicFolders } from "@/services/libraryApi";
-import { currentTrack, usePlayerStore, useProgressStore } from "@/store/playerStore";
+import { usePlayerStore, useProgressStore } from "@/store/playerStore";
 import { useCatalogStore } from "@/store/catalogStore";
 import { useLibraryStore } from "@/store/libraryStore";
 import { navigate } from "@/store/navigationStore";
 import { useAuthStore } from "@/store/authStore";
 import { selectionAccent, selectionAccents, useSettingsStore } from "@/store/settingsStore";
-import type { ProviderInfo, ProviderState } from "@/types/catalog";
-import { DEFAULT_DISCORD_SETTINGS, type DiscordSettings } from "@/types/catalog";
+import type { DiscordSettings, ProviderInfo, ProviderState } from "@/types/catalog";
 import { ArtworkCacheSection } from "@/components/settings/ArtworkCacheSection";
 import { BackgroundStudio } from "@/components/settings/BackgroundStudio";
+import { MusicTaste } from "@/components/settings/MusicTaste";
+import { useTasteStore } from "@/store/tasteStore";
 import { useNativePreference } from "@/components/settings/useNativePreference";
-import { settingsApi, type AudioPreferences, type WindowPreferences } from "@/services/settingsApi";
+import { RELEASES_PAGE, settingsApi, type AudioPreferences, type WindowPreferences } from "@/services/settingsApi";
 import { useListeningHistoryStore } from "@/store/listeningHistoryStore";
 import { formatDuration } from "@/utils/format";
 import { BYTES_PER_GB, CacheControls, formatBytes, limitInputFromStatus } from "@/components/settings/CacheControls";
@@ -343,198 +345,139 @@ function DiscordProgress() {
 }
 
 function DiscordRichPresenceCard() {
-  const [settings, setSettings] = useState<DiscordSettings>(DEFAULT_DISCORD_SETTINGS);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
-  const [loadedSettings, setLoadedSettings] = useState(false);
-  const track = usePlayerStore(currentTrack);
-  const status = usePlayerStore((s) => s.status);
-
-  const refresh = useCallback(async () => {
-    try {
-      const loaded = await discordApi.getSettings();
-      const next = { ...DEFAULT_DISCORD_SETTINGS, ...loaded };
-      setSettings(next);
-      setLoadedSettings(true);
-      const status = await refreshConnectionStatus();
-      setConnectionStatusText(status);
-    } catch (e) {
-      setMessage({ ok: false, text: errorMessage(e) });
-    }
-  }, []);
+  const { settings, activity, error, saving, cleared } = useDiscordPresence();
+  const isPrivate = useSettingsStore((s) => s.privateSession || !s.shareListening);
+  const [status, setStatus] = useState<DiscordStatus | null>(null);
+  const active = settings?.enabled && settings.displayMode !== "disabled";
 
   useEffect(() => {
-    void refresh();
-    const interval = setInterval(async () => {
-      const status = await refreshConnectionStatus();
-      setConnectionStatusText(status);
-    }, 5000);
-    return () => clearInterval(interval);
-  }, [refresh]);
-
-  const setConnectionStatusText = (status: "connected" | "not_running" | "failed" | "disconnected") => {
-    setConnectionStatusLabel(
-      status === "connected" ? "Connected"
-        : status === "not_running" ? "Discord not running"
-        : status === "failed" ? "Connection failed"
-        : "Disconnected"
+    if (!active || saving) return;
+    let cancelled = false;
+    const refresh = () => discordApi.getStatus().then(
+      (next) => { if (!cancelled) setStatus(next); },
+      () => { if (!cancelled) setStatus("ConnectionFailed"); },
     );
-  };
+    void refresh();
+    const interval = setInterval(refresh, 5000);
+    return () => { cancelled = true; clearInterval(interval); };
+  }, [active, saving]);
 
-  const [connectionStatusLabel, setConnectionStatusLabel] = useState("Checking…");
+  if (!settings) return error ? <div role="alert">{error} <Button onClick={loadDiscordSettings}>Reload Discord settings</Button></div>
+    : <p role="status">Loading Discord settings…</p>;
 
-  const set = <K extends keyof DiscordSettings>(key: K, value: DiscordSettings[K]) => setSettings((s) => ({ ...s, [key]: value }));
-
-  const save = async (applyPresence = true) => {
-    setBusy(true);
-    setMessage(null);
-    try {
-      const next = { ...settings };
-      await discordApi.setSettings(next);
-      setDiscordSettings(next, false);
-      setSettings(next);
-      if (!next.enabled) {
-        setConnectionStatusLabel("Disconnected");
-      } else if (applyPresence) {
-        await syncDiscordPresence(true);
-        const status = await refreshConnectionStatus();
-        setConnectionStatusText(status);
-      }
-      setMessage({ ok: true, text: next.enabled ? "Discord Rich Presence settings saved." : "Discord Rich Presence disabled and cleared." });
-    } catch (e) {
-      setMessage({ ok: false, text: errorMessage(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const clearNow = async () => {
-    setBusy(true);
-    try {
-      await clearDiscordActivity();
-      setMessage({ ok: true, text: "Discord presence cleared." });
-    } catch (e) {
-      setMessage({ ok: false, text: errorMessage(e) });
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const privateSession = useSettingsStore((state) => state.privateSession);
-  const shareListening = useSettingsStore((state) => state.shareListening);
-  const preview = (() => {
-    if (!loadedSettings) return message?.ok === false ? "Reload Discord settings to see a preview." : "Loading settings…";
-    if (privateSession || !shareListening) return "Listening activity is private.";
-    if (!settings.enabled) return "Rich Presence is disabled.";
-    if (settings.displayMode === "disabled") return "Display mode is disabled.";
-    if (!track || status === "idle") return "No track is currently playing.";
-    if (settings.hideLocalFiles && track.source.kind === "local") return "Local files are hidden from presence.";
-    if (settings.hideYoutubeMusic && track.source.kind === "catalog" && track.source.provider === "youtubemusic") return "YouTube tracks are hidden from presence.";
-    const minimal = settings.displayMode === "minimal";
-    const current = settings.displayMode === "current_track";
-    const art = current && settings.showArtwork && settings.useAlbumArtwork && track.artworkSrc?.startsWith("https://")
-      ? track.artworkSrc : null;
-    const logo = settings.showNoctaneLogo || settings.useNoctaneBranding;
-    const parts = [settings.showArtist && track.artistName, settings.showAlbum && track.albumTitle,
-      settings.showStatus && (status === "paused" ? "Paused" : "Playing")].filter(Boolean);
-    const minimalText = status === "paused" ? "Paused in Noctane" : "Listening in Noctane";
-    const details = minimal ? (settings.showStatus ? minimalText : "Noctane")
-      : current ? (settings.showTitle ? discordText(track.title) : "Listening in Noctane")
-      : settings.customDetails || "Listening in Noctane";
-    const state = minimal ? "" : current ? discordText(parts.join(" • ")) : settings.customState;
-    return <div className="settings-actions">
-      {art ? <img src={art} alt="" width={44} height={44} className="rounded-md" referrerPolicy="no-referrer" />
-        : logo && <NoctaneMark className="w-10 text-accent" />}
-      <div className="min-w-0 flex-1">
-        <strong>{details}</strong>
-        {state && <div>{state}</div>}
-        {current && settings.showTimestamps && status === "playing" && <DiscordProgress />}
-      </div>
-    </div>;
-  })();
+  const connection = !active ? "Rich Presence is off" : status === "Connected" ? "Connected to Discord"
+    : status === "DiscordNotRunning" ? "Discord not detected. Waiting for the desktop app."
+    : status === "ConnectionFailed" ? "Connection failed. Retrying automatically."
+    : "Connecting to Discord…";
+  const art = activity?.assets?.large_image;
+  const badge = activity?.assets?.small_image;
+  const regular = settings.displayMode === "current_track";
+  const rows = [
+    ["showTimestamps", "Playback timeline", "Show elapsed and remaining time while a track plays."],
+    ["showArtwork", "Track artwork", "Show the track or album cover on your Discord profile."],
+    ["showArtistBadge", "Artist photo badge", "Show the artist’s photo in the corner when one is available."],
+    ["showWhenPaused", "Show when paused", "Keep the activity visible with a paused indicator."],
+  ] as const;
 
   return (
-    <section className="settings-card">
-      <div className="settings-heading">
-        <Disc3 aria-hidden="true" />
-        <h3>Discord Rich Presence</h3>
-        <span role="status" className="settings-badge" data-active={connectionStatusLabel === "Connected"}>
-          <span className="sr-only">Connection status</span>
-          {connectionStatusLabel}
-        </span>
-        <span className="ml-auto flex items-center gap-2 text-xs text-fg-faint">
-          {settings.enabled ? "On" : "Off"}
-          <Switch checked={settings.enabled} disabled={busy || !loadedSettings} label={settings.enabled ? "Disable Discord Rich Presence" : "Enable Discord Rich Presence"} onChange={(on) => set("enabled", on)} />
-        </span>
+    <section className="discord-rpc" aria-labelledby="discord-rpc-title">
+      <h3 id="discord-rpc-title">Discord RPC</h3>
+      <p>Show what you're listening to on Discord with album art, artist badge and progress bar.</p>
+      <div className="discord-group discord-connection">
+        <span className="discord-app-icon"><DiscordIcon /></span>
+        <div className="settings-label">Discord app
+          <div className="settings-detail" role="status" data-connected={active && status === "Connected"}>{connection}</div>
+        </div>
+        <Switch checked={!!active} label={active ? "Disable Discord Rich Presence" : "Enable Discord Rich Presence"}
+          onChange={(enabled) => saveDiscordSettings({ enabled, displayMode: settings.displayMode === "disabled" ? "current_track" : settings.displayMode })} />
       </div>
-      <p className="text-sm text-fg-dim">
-        Share what you’re playing with Discord on this computer. Your file paths stay private.
-      </p>
-      <SettingRow title="Display mode">
-        <select aria-label="Display mode" disabled={busy || !loadedSettings} value={settings.displayMode} onChange={(e) => set("displayMode", e.target.value as DiscordSettings["displayMode"])}>
-          <option value="current_track">Current track</option>
-          <option value="custom_text">Custom text</option>
-          <option value="minimal">Minimal</option>
-          <option value="disabled">Disabled</option>
-        </select>
-      </SettingRow>
-      {settings.displayMode === "custom_text" && <div className="settings-columns mb-4">
-        <label className="flex flex-col gap-1 text-xs text-fg-faint">
-          Custom details
-          <input type="text" autoComplete="off" name="details" disabled={busy} value={settings.customDetails} maxLength={128} onChange={(e) => set("customDetails", e.target.value)} />
-        </label>
-        <label className="flex flex-col gap-1 text-xs text-fg-faint">
-          Custom state
-          <input type="text" autoComplete="off" name="state" disabled={busy} value={settings.customState} maxLength={128} onChange={(e) => set("customState", e.target.value)} />
-        </label>
-      </div>}
-      <div className="settings-columns text-sm text-fg-dim">
-        {([
-          ["Track details", [
-            ["showTitle", "Show title"],
-            ["showArtist", "Show artist"],
-            ["showAlbum", "Show album"],
-            ["showTimestamps", "Show elapsed time"],
-            ["showStatus", "Show playback status"],
-          ]],
-          ["Artwork", [
-            ["showArtwork", "Show online artwork"],
-            ["useAlbumArtwork", "Prefer album artwork"],
-            ["showNoctaneLogo", "Use Noctane logo for missing art"],
-          ]],
-          ["Privacy", [
-            ["hideLocalFiles", "Hide local files"],
-            ["hideYoutubeMusic", "Hide YouTube tracks"],
-          ]],
-        ] as const).map(([group, options]) => (
-          <fieldset key={group} disabled={busy || !loadedSettings} className="min-w-0">
-            <legend className="mb-1 font-semibold text-fg">{group}</legend>
-            {options.map(([key, label]) => (
-              <label key={key} className="flex items-center gap-2">
-                <input type="checkbox" checked={settings[key]} onChange={(e) => set(key, e.target.checked)} />
-                <span>{label}</span>
-              </label>
-            ))}
-          </fieldset>
+      <p>{isPrivate ? "Listening activity is private." : "Rich Presence uses the Discord desktop app. You don’t need to link your account."}</p>
+      {error && <div role="alert" className="mt-2 text-sm text-danger">{error}</div>}
+
+      <h4>Display</h4>
+      <div className="discord-group">
+        <SettingRow title="Status line" detail="Choose what appears after “Listening to” on Discord.">
+          <select aria-label="Status line" disabled={!regular} value={settings.statusLine}
+            onChange={(e) => saveDiscordSettings({ statusLine: e.target.value as DiscordSettings["statusLine"] })}>
+            <option value="artist">Artist</option>
+            <option value="track">Track title</option>
+            <option value="album">Album</option>
+          </select>
+        </SettingRow>
+        {rows.map(([key, title, detail]) => (
+          <SettingRow key={key} title={title} detail={detail}>
+            <Switch label={title} disabled={!regular && key !== "showWhenPaused"}
+              checked={settings[key] && (key !== "showArtwork" || settings.useAlbumArtwork)}
+              onChange={(value) => saveDiscordSettings(key === "showArtwork" ? { showArtwork: value, useAlbumArtwork: value } : { [key]: value })} />
+          </SettingRow>
         ))}
       </div>
-      {track && <div className="settings-actions mt-3 text-xs text-fg-faint">
-        <span className="capitalize">{status}</span>
-        <span className="min-w-0 flex-1">{track.title}{track.artistName ? ` — ${track.artistName}` : ""}</span>
-        <DiscordProgress />
-      </div>}
-      <div className="settings-inset mt-4" role="group" aria-label="Discord preview">
-        <div className="text-xs font-medium text-fg-faint">Preview</div>
-        <div className="mt-1 text-sm text-fg">{preview}</div>
+
+      <h4>Profile buttons</h4>
+      <div className="discord-group">
+        <SettingRow title="Listen on Noctane" detail="Appears only for tracks with a supported Noctane link. Track links aren’t available yet.">
+          <Switch label="Listen on Noctane" checked={settings.listenButton} onChange={(listenButton) => saveDiscordSettings({ listenButton })} />
+        </SettingRow>
+        <SettingRow title="Download Noctane" detail="Link to the official releases page when a public release is available.">
+          <Switch label="Download Noctane" checked={settings.downloadButton} onChange={(downloadButton) => saveDiscordSettings({ downloadButton })} />
+        </SettingRow>
       </div>
-      <div className="mt-4 flex flex-wrap items-center gap-2">
-        {!loadedSettings && message && <Button onClick={() => void refresh()}>Reload Discord settings</Button>}
-        <Button variant="primary" disabled={busy || !loadedSettings} onClick={() => void save(true)}><Save className="h-4 w-4" />Save and apply</Button>
-        <Button disabled={busy || !loadedSettings} onClick={() => void save(false)}>Save</Button>
-        <Button variant="ghost" disabled={busy} onClick={() => void clearNow()}>Clear presence</Button>
+      <details className="discord-group discord-options" open={!regular || undefined}>
+        <summary>Display mode and privacy</summary>
+        <SettingRow title="Display mode">
+          <select aria-label="Display mode" value={settings.displayMode}
+            onChange={(e) => saveDiscordSettings({ displayMode: e.target.value as DiscordSettings["displayMode"] })}>
+            <option value="current_track">Current track</option>
+            <option value="custom_text">Custom text</option>
+            <option value="minimal">Minimal</option>
+            <option value="disabled">Disabled</option>
+          </select>
+        </SettingRow>
+        {settings.displayMode === "custom_text" && <div className="settings-columns mb-4">
+          <label className="flex flex-col gap-1 text-sm">Custom details
+            <input maxLength={128} value={settings.customDetails} onChange={(e) => saveDiscordSettings({ customDetails: e.target.value })} />
+          </label>
+          <label className="flex flex-col gap-1 text-sm">Custom state
+            <input maxLength={128} value={settings.customState} onChange={(e) => saveDiscordSettings({ customState: e.target.value })} />
+          </label>
+        </div>}
+        <div className="settings-columns pb-3 text-sm text-fg-dim">
+          {([
+            ["showTitle", "Show title"], ["showArtist", "Show artist"], ["showAlbum", "Show album"],
+            ["showStatus", "Show playback status in minimal mode"], ["showNoctaneLogo", "Use Noctane logo for missing art"],
+            ["hideLocalFiles", "Hide local files"], ["hideYoutubeMusic", "Hide YouTube tracks"],
+          ] as const).map(([key, label]) => (
+            <label key={key} className="flex items-center gap-2">
+              <input type="checkbox" checked={settings[key]} onChange={(e) => saveDiscordSettings({ [key]: e.target.checked })} />
+              {label}
+            </label>
+          ))}
+        </div>
+      </details>
+
+      <div className="discord-group discord-preview" role="group" aria-label="Discord preview">
+        <div className="settings-actions">
+          <strong>Preview</strong>
+          <Button className="ml-auto" variant="ghost" disabled={!active || saving} onClick={() => setPresenceCleared(!cleared)}>
+            {cleared ? "Restore presence" : "Clear presence"}
+          </Button>
+        </div>
+        <div className="settings-actions text-sm">
+          {activity ? <>
+            {(art || badge) && <div className="discord-cover">
+              {art && art !== "noctane" ? <img src={art} alt="" referrerPolicy="no-referrer" /> : <NoctaneMark className="w-10 text-accent" />}
+              {badge && <img className="discord-badge" src={badge} alt="" referrerPolicy="no-referrer" />}
+            </div>}
+            <div className="min-w-0 flex-1">
+              <strong>{activity.details}</strong>
+              {activity.state && <div>{activity.state}</div>}
+              {activity.timestamps && <DiscordProgress />}
+              {activity.buttons?.map((button) => <span className="settings-badge" key={button.label}>{button.label}</span>)}
+            </div>
+          </> : <span role="status">{cleared ? "Discord presence cleared." : !active ? "Rich Presence is disabled."
+            : isPrivate ? "Activity sharing is off." : "No visible track right now."}</span>}
+        </div>
       </div>
-      {busy && <p role="status" className="mt-2 flex items-center gap-2 text-sm text-fg-dim"><Loader2 className="h-4 w-4 animate-spin" /> Working…</p>}
-      {message && <p className={cn("mt-2 text-sm", message.ok ? "text-fg-dim" : "text-danger")} role="status">{message.text}</p>}
     </section>
   );
 }
@@ -734,8 +677,8 @@ const SETTING_TABS: { id: string; label: string; icon: typeof Music; terms: stri
   { id: "playback", label: "Playback", icon: Headphones, terms: "volume autoplay gapless crossfade duration normalize silence output device audio quality equalizer" },
   { id: "shortcuts", label: "Shortcuts", icon: Keyboard, terms: "keyboard media keys global Ctrl Space track menu" },
   { id: "appearance", label: "Appearance", icon: Palette, terms: "theme color mode accent density interface sounds ambient glow reduce motion glass blur opacity" },
-  { id: "background", label: "Personalization", icon: Zap, terms: "custom colors motion speed brightness film grain vignette saturation hue shift looks" },
-  { id: "sources", label: "Integrations", icon: PlugZap, terms: "Discord YouTube Music SoundCloud MassiveMusic Rich Presence" },
+  { id: "background", label: "Personalization", icon: Zap, terms: "music taste genres artists discovery recommendations custom colors motion speed brightness film grain vignette saturation hue shift looks" },
+  { id: "sources", label: "Integrations", icon: PlugZap, terms: "Discord RPC YouTube Music SoundCloud MassiveMusic Rich Presence artist badge timeline" },
   { id: "storage", label: "Cache", icon: Database, terms: "audio artwork limit unlimited disk usage" },
   { id: "library", label: "Library", icon: LibraryBig, terms: "music folders scan import" },
   { id: "downloads", label: "Downloads", icon: Download, terms: "folder local import offline music" },
@@ -1218,11 +1161,14 @@ function PrivacyPanel() {
     <section className="settings-card">
       <h3>On this device</h3>
       <SettingRow title="Clear listening history" detail="Removes the tracks displayed in Recently Played.">
-        <Button className="settings-danger" variant="ghost" onClick={() => {
-          if (!window.confirm("Clear Recently Played on this device?")) return;
+        <Button className="settings-danger" variant="ghost" onClick={async () => {
           try {
+            const { owner, save } = useTasteStore.getState();
+            if (!await window.confirm("Clear Recently Played on this device?")) return;
+            if (owner !== useTasteStore.getState().owner) return;
             useListeningHistoryStore.getState().clear();
-            setMessage("Recently Played cleared.");
+            const cleared = await save({ activity: [], seen: [] });
+            setMessage(cleared ? "Recently Played cleared." : "Recently Played cleared. Could not clear recommendation activity.");
           } catch (error) {
             setMessage(`Could not clear the stored history: ${errorMessage(error)}`);
           }
@@ -1239,7 +1185,6 @@ function PrivacyPanel() {
   </>;
 }
 
-const RELEASES_PAGE = "https://github.com/xlow12345/noctane-player-project/releases";
 const LICENSES = [
   ["Tauri", "https://github.com/tauri-apps/tauri#license"],
   ["React", "https://github.com/facebook/react/blob/main/LICENSE"],
@@ -1418,7 +1363,7 @@ const PANELS: Record<string, () => JSX.Element> = {
   account: AccountPanel,
   general: GeneralPanel,
   appearance: AppearancePanel,
-  background: () => <BackgroundStudio />,
+  background: () => <><MusicTaste /><BackgroundStudio /></>,
   playback: PlaybackPanel,
   library: LibraryPanel,
   storage: StoragePanel,

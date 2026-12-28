@@ -63,7 +63,7 @@ function ArtistContent({ id }: { id: number }) {
         metadata={<><span>{pluralize(artist.albumCount, "album")}</span><span>{pluralize(artist.trackCount, "song")}</span></>}
         actions={(
           <>
-            <PlaybackActions tracks={playerTracks} emptyReason="No playable tracks for this artist" />
+            <PlaybackActions context={{ kind: "artist", title: artist.name, route: { page: "artist", id } }} tracks={playerTracks} emptyReason="No playable tracks for this artist" />
             <ShareButton kind="artist" id={`artist:${artist.id}`} title={artist.name} sub={pluralize(artist.trackCount, "song")} artworkUrl={artist.imagePath} />
             <RatingStars trackId={`artist:${id}`} entityLabel="artist" currentRating={rating} onRate={(value) => setRating("artist", String(id), value)} size="sm" />
           </>
@@ -81,7 +81,7 @@ function ArtistContent({ id }: { id: number }) {
         ) : visibleTracks.length === 0 ? (
           <EmptyState icon={Users} title="No tracks yet" description="Tracks for this artist will appear here." />
         ) : (
-          <TrackList tracks={visibleTracks} columns={{ ...LIBRARY_COLUMNS, artist: false, artistSubtitle: false }} rowHeight={56} presentation="music" />
+          <TrackList playSingle tracks={visibleTracks} columns={{ ...LIBRARY_COLUMNS, artist: false, artistSubtitle: false }} rowHeight={56} presentation="music" />
         )}
       </MusicSection>
       {albums.length > 0 && (

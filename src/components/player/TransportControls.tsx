@@ -1,5 +1,5 @@
 import { Pause, Play, Repeat, Repeat1, Shuffle, SkipBack, SkipForward, Volume2, VolumeX } from "lucide-react";
-import { useState, type CSSProperties, type MouseEventHandler, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type MouseEventHandler, type ReactNode } from "react";
 import { usePlayerStore, useProgressStore } from "@/store/playerStore";
 import { formatDuration } from "@/utils/format";
 
@@ -70,14 +70,35 @@ export function ProgressBar({ disabled }: { disabled: boolean }) {
   );
 }
 
-export function VolumeControl() {
+export function VolumeControl({ expandable = false }: { expandable?: boolean }) {
+  const [touchOpen, setTouchOpen] = useState(false);
+  const controls = useRef<HTMLDivElement>(null);
+  const [touch, setTouch] = useState(() => expandable && !!window.matchMedia?.("(pointer: coarse)").matches);
+  useEffect(() => {
+    if (!touchOpen) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!controls.current?.contains(event.target as Node)) setTouchOpen(false);
+    };
+    document.addEventListener("pointerdown", closeOutside);
+    return () => document.removeEventListener("pointerdown", closeOutside);
+  }, [touchOpen]);
   const volume = usePlayerStore((s) => s.volume);
   const muted = usePlayerStore((s) => s.muted);
   const { setVolume, toggleMute } = usePlayerStore.getState();
   const Icon = muted || volume === 0 ? VolumeX : Volume2;
   return (
-    <div className="transport-volume-controls">
-      <ControlButton label={muted ? "Unmute" : "Mute"} onClick={toggleMute}>
+    <div className="transport-volume-controls" ref={controls} data-expanded={touchOpen || undefined}
+      onPointerDownCapture={(event) => setTouch(expandable && event.pointerType === "touch")}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && touchOpen) {
+          event.preventDefault();
+          setTouchOpen(false);
+        }
+      }}>
+      <ControlButton label={touch ? "Volume" : muted ? "Unmute" : "Mute"} expanded={touch ? touchOpen : undefined} onClick={() => {
+        if (touch) setTouchOpen(open => !open);
+        else toggleMute();
+      }}>
         <Icon className="h-4 w-4" />
       </ControlButton>
       <input
@@ -102,7 +123,7 @@ export function TransportButtons({ disabled }: { disabled: boolean }) {
   const shuffle = usePlayerStore((s) => s.shuffle);
   const hasQueued = usePlayerStore((s) => s.queue.length > 0);
   const canStart = disabled && hasQueued;
-  const hasNext = usePlayerStore((s) => s.index < s.queue.length - 1 || s.repeat === "all");
+  const hasNext = usePlayerStore((s) => s.index < s.queue.length - 1 || s.repeat === "all" || s.refillStatus === "loading");
   const { toggle, next, previous, cycleRepeat, toggleShuffle } = usePlayerStore.getState();
   const playing = status === "playing";
   const loading = status === "loading";

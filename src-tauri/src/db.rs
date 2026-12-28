@@ -6,11 +6,28 @@ use crate::error::AppError;
 
 /// Shared database handle managed by Tauri. Cheap to clone.
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db {
+    connection: Arc<Mutex<Connection>>,
+    // Serialized by the connection lock, shared by every clone (lrc.red, Lrcmux).
+    pub(crate) lyrics_cooldown_generations: Arc<[std::sync::atomic::AtomicU64; 2]>,
+    pub(crate) lyrics_cooldown_changes: tokio::sync::watch::Sender<()>,
+}
 
 impl Db {
     pub fn new(conn: Connection) -> Self {
-        Db(Arc::new(Mutex::new(conn)))
+        Db {
+            connection: Arc::new(Mutex::new(conn)),
+            lyrics_cooldown_generations: Arc::default(),
+            lyrics_cooldown_changes: tokio::sync::watch::Sender::new(()),
+        }
+    }
+
+    #[cfg(all(test, not(feature = "commercial")))]
+    pub(crate) fn assert_connection_contended(&self) {
+        assert!(matches!(
+            self.connection.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
     }
 
     /// Runs `f` with exclusive access to the connection.
@@ -19,14 +36,14 @@ impl Db {
         f: impl FnOnce(&mut Connection) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         let mut guard = self
-            .0
+            .connection
             .lock()
             .map_err(|_| AppError::Database("database lock was poisoned".into()))?;
         f(&mut guard)
     }
 }
 
-pub(crate) const SCHEMA_VERSION: i32 = 10;
+pub(crate) const SCHEMA_VERSION: i32 = 12;
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
@@ -419,6 +436,48 @@ pub(crate) fn migrate(conn: &Connection) -> rusqlite::Result<()> {
              ALTER TABLE playlists ADD COLUMN description TEXT NOT NULL DEFAULT '';
              PRAGMA user_version = 10;
              COMMIT;",
+        )?;
+    }
+    if version < 11 {
+        // Lyrics cache and provider cooldown tables (Phase 2A).
+        // Cache identity is the TrackFingerprint hash (SHA-256 of canonical
+        // serialization), not the internal tracks.id, because catalog tracks
+        // from YouTube Music are not necessarily persisted in the tracks table.
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS lyrics_cache (
+                fingerprint_hash   TEXT NOT NULL,
+                provider           TEXT NOT NULL,
+                sync_level         TEXT NOT NULL,
+                match_confidence   TEXT,
+                matching_method    TEXT,
+                plain_lyrics       TEXT,
+                synced_json        TEXT NOT NULL,
+                fetched_at         INTEGER NOT NULL,
+                ttl_seconds        INTEGER,
+                negative           INTEGER NOT NULL DEFAULT 0,
+                lookup_attempted   INTEGER NOT NULL DEFAULT 0,
+                last_attempt_at    INTEGER,
+                PRIMARY KEY (fingerprint_hash, provider)
+            );
+            CREATE INDEX IF NOT EXISTS idx_lyrics_cache_fingerprint ON lyrics_cache(fingerprint_hash);
+            CREATE INDEX IF NOT EXISTS idx_lyrics_cache_fetched ON lyrics_cache(fetched_at);
+
+            CREATE TABLE IF NOT EXISTS lyrics_provider_cooldown (
+                provider      TEXT PRIMARY KEY,
+                blocked_until INTEGER NOT NULL,
+                reason        TEXT NOT NULL,
+                retry_after   INTEGER
+            );
+            ",
+        )?;
+    }
+    if version < 12 {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS music_taste (
+                owner TEXT PRIMARY KEY,
+                profile TEXT NOT NULL CHECK(json_valid(profile))
+            );",
         )?;
     }
     conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;

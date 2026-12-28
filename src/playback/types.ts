@@ -1,5 +1,5 @@
 import type { Route } from "@/store/navigationStore";
-import type { PlaybackKind, ProviderId } from "@/types/catalog";
+import type { CatalogArtistCredit, PlaybackKind, ProviderId } from "@/types/catalog";
 
 /** Where a track's audio comes from. Everything the player needs to start it. */
 export type PlayerSource =
@@ -13,12 +13,23 @@ export type PlayerSource =
       releaseId?: string | null;
     };
 
+export type PlaybackContext = {
+  kind: "album" | "playlist" | "artist" | "track";
+  title: string;
+  route?: Route;
+};
+
 /** A track in the playback queue, independent of where it came from. */
 export interface PlayerTrack {
   /** Unique: "local:<id>" or "<provider>:<id>". */
   id: string;
   title: string;
+  isrc?: string | null;
+  musicbrainzId?: string | null;
+  genre?: string | null;
+  bpm?: number | null;
   artistName: string | null;
+  artistCredits?: CatalogArtistCredit[] | null;
   albumTitle: string | null;
   year?: string | number | null;
   explicit?: boolean;

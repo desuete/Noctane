@@ -1,4 +1,4 @@
-//! Opt-in Linux workers. One process per existing extraction lane, using private pipes.
+//! Linux workers. One process per existing extraction lane, using private pipes.
 
 use std::io;
 use std::path::Path;
@@ -71,7 +71,7 @@ impl Worker {
     async fn start(cli: &Path, script: &str) -> Result<(Self, String), Fault> {
         let mut command = Command::new("python3");
         command
-            .args(["-u", "-c", script])
+            .args(["-I", "-u", "-c", script])
             .arg(cli)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -315,7 +315,7 @@ impl Pool {
         let result = timeout(STARTUP_TIMEOUT, self.start(cli))
             .await
             .unwrap_or(Err(Fault::StartupTimeout));
-        if matches!(result, Err(Fault::Unavailable | Fault::Version)) {
+        if matches!(result, Err(Fault::Unavailable | Fault::Version | Fault::Startup)) {
             self.unsupported.store(true, Ordering::Relaxed);
         }
         result

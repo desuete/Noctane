@@ -3,7 +3,7 @@ import { AudioLines, Play } from "lucide-react";
 import { Artwork } from "@/components/ui/Artwork";
 import { musicTrackGrid } from "@/components/ui/musicTrackGrid";
 import { EntityLink } from "@/components/library/EntityLink";
-import { UNKNOWN_ARTIST } from "@/library/search";
+import { formatTrackArtists, trackArtistCredits } from "@/utils/trackArtists";
 import { fromCatalog, playSingleTrack } from "@/playback/sources";
 import { currentTrack, usePlayerStore } from "@/store/playerStore";
 import { useYtDlpPrefetch } from "@/hooks/useYtDlpPrefetch";
@@ -11,9 +11,7 @@ import type { Route } from "@/store/navigationStore";
 import type { CatalogTrack } from "@/types/catalog";
 import { cn } from "@/utils/cn";
 import { formatDuration } from "@/utils/format";
-import { artworkLogWrite } from "@/services/perfApi";
 import { AvailabilityBadge } from "./badges";
-import { perfLogEvent } from "@/services/perfApi";
 import { RatingStars } from "@/components/ui/RatingStars";
 import { TrackQueueMenu } from "@/components/player/TrackQueueMenu";
 import { ShareButton } from "@/components/ui/ShareButton";
@@ -49,59 +47,36 @@ export function albumRoute(track: CatalogTrack): Route | null {
     : null;
 }
 
-function ArtistCredit({ track, className }: { track: CatalogTrack; className?: string }) {
-  const credits = track.artistCredits?.filter((c) => c.text.length > 0) ?? [];
-  const hasRefSegments = credits.some((c) => c.artistRef);
-  if (credits.length > 0 && hasRefSegments) {
+export function TrackArtistCredit({ track, className, card }: { track: CatalogTrack; className?: string; card?: boolean }) {
+  const credits = trackArtistCredits(track);
+  if (!credits.some((credit) => credit.artistRef)) {
     return (
-      <span className={cn("truncate", className)}>
-        {credits.map((credit, i) => {
-          const route = credit.artistRef
-            ? { page: "catalogArtist" as const, provider: credit.artistRef.provider, id: credit.artistRef.id }
-            : null;
-          if (route) {
-            return (
-              <EntityLink key={i} route={route} className="inline">
-                {credit.text}
-              </EntityLink>
-            );
-          }
-          return (
-            <span key={i} className={credit.text.trim().length === 0 ? undefined : "text-fg-faint"}>
-              {credit.text}
-            </span>
-          );
-        })}
-      </span>
+      <EntityLink route={artistRoute(track)} className={className}>
+        {credits.map((credit) => credit.text).join("")}
+      </EntityLink>
     );
   }
   return (
-    <EntityLink route={artistRoute(track)} className={className}>
-      {track.artistName ?? UNKNOWN_ARTIST}
-    </EntityLink>
+    <span className={cn("truncate", card && "min-w-0", className)}>
+      {credits.map(({ text, artistRef }, i) => artistRef ? (
+        <EntityLink key={i} route={{ page: "catalogArtist", ...artistRef }} className="inline">{text}</EntityLink>
+      ) : (
+        <span key={i} className={card ? "text-fg-dim" : "text-fg-faint"}>{text}</span>
+      ))}
+    </span>
   );
 }
 
 interface Props {
   track: CatalogTrack;
+  onPlay?: () => void;
   columns: CatalogColumns;
   indexLabel?: string;
   presentation?: "music";
   showDuration?: boolean;
 }
 
-export const CatalogTrackRow = memo(function CatalogTrackRow({ track, columns, indexLabel, presentation, showDuration = true }: Props) {
-  // DIAGNOSTICS: log the complete track object received from Tauri
-  artworkLogWrite(`frontend.track`, JSON.stringify({
-    key: track.key,
-    provider: track.provider,
-    providerId: track.providerId,
-    title: track.title,
-    artworkUrl: track.artworkUrl,
-    artistName: track.artistName,
-    albumTitle: track.albumTitle,
-  }));
-
+export const CatalogTrackRow = memo(function CatalogTrackRow({ track, onPlay, columns, indexLabel, presentation, showDuration = true }: Props) {
   const [menuOpen, setMenuOpen] = useState(false);
   const playing = usePlayerStore((s) => currentTrack(s)?.id === track.key);
   const playable = track.playback.kind === "full";
@@ -109,8 +84,8 @@ export const CatalogTrackRow = memo(function CatalogTrackRow({ track, columns, i
   const play = () => {
     if (!playable) return;
     prefetch.cancel();
-    perfLogEvent(track.key, track.provider, "playback.track_clicked", track.title);
-    playSingleTrack(track);
+    if (onPlay) onPlay();
+    else playSingleTrack(track);
   };
 
   const rating = useRatingStore((s) => s.getRating("track", track.key));
@@ -170,7 +145,7 @@ export const CatalogTrackRow = memo(function CatalogTrackRow({ track, columns, i
           </div>
           {(!columns.artist || presentation && !playable) && (
             <div className={cn("max-w-full text-xs", presentation && "music-track-meta")}>
-              {!columns.artist && <ArtistCredit track={track} className="max-w-full" />}
+              {!columns.artist && <TrackArtistCredit track={track} className="max-w-full" />}
               {presentation && availability}
             </div>
           )}
@@ -179,7 +154,7 @@ export const CatalogTrackRow = memo(function CatalogTrackRow({ track, columns, i
 
       {columns.artist && (
         <div className="flex min-w-0">
-          <ArtistCredit track={track} />
+          <TrackArtistCredit track={track} />
         </div>
       )}
       {columns.album && (track.albumTitle || presentation) && (
@@ -210,7 +185,7 @@ export const CatalogTrackRow = memo(function CatalogTrackRow({ track, columns, i
           kind="track"
           id={track.key}
           title={track.title}
-          sub={track.artistName ?? UNKNOWN_ARTIST}
+          sub={formatTrackArtists(track)}
           artworkUrl={track.artworkUrl}
           className={presentation ? "music-track-share" : "ml-2"}
         />

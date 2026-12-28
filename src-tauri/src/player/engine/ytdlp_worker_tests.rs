@@ -12,6 +12,8 @@ send('ready', yt_dlp_version='fixture')
 for line in sys.stdin:
     req = json.loads(line)
     action = req['args'][-1].split('=')[-1]
+    if action == 'saver':
+        assert req['args'][req['args'].index('--format')+1] == 'worstaudio'
     if action == 'fresh':
         assert '--check-formats' in req['args']
         assert '--retries' in req['args']
@@ -173,7 +175,7 @@ async fn cancellation_while_queued_and_extracting_cannot_reuse_a_partial_frame()
 async fn crash_and_invalid_or_malformed_worker_results_use_cli_fallback() {
     let fixture = Fixture::new();
     let cache = YtDlpStreamCache {
-        worker: Some(fixture.pool()),
+        worker: Some(fixture.pool().into()),
         ..YtDlpStreamCache::new(2)
     };
     for action in [
@@ -251,7 +253,7 @@ async fn prewarm_publishes_only_after_handshake_and_does_not_delay_play() {
 async fn checked_recovery_uses_the_existing_worker_or_cli_without_spawning() {
     let fixture = Fixture::new();
     let cache = YtDlpStreamCache {
-        worker: Some(fixture.pool()),
+        worker: Some(fixture.pool().into()),
         ..YtDlpStreamCache::new(2)
     };
     let worker = cache.worker.as_ref().unwrap();
@@ -284,6 +286,16 @@ async fn checked_recovery_uses_the_existing_worker_or_cli_without_spawning() {
         .unwrap();
     assert_eq!(pid(&before), pid(&checked));
     assert!(checked.url.ends_with("/fresh"));
+    let saver = YtDlpStreamCache {
+        quality: crate::settings::AudioQuality::DataSaver,
+        worker: cache.worker.clone(),
+        ..YtDlpStreamCache::new(1)
+    };
+    let stream = saver
+        .extract("saver", &fixture.cli, ExtractionMode::Unchecked, false)
+        .await
+        .unwrap();
+    assert_eq!(pid(&stream), pid(&before));
     let cli = cache
         .extract_with_clients(
             "malformed",
@@ -308,7 +320,7 @@ async fn prewarm_version_mismatch_leaves_cli_playback_available() {
         ..fixture.pool()
     };
     let cache = YtDlpStreamCache {
-        worker: Some(pool),
+        worker: Some(pool.into()),
         ..YtDlpStreamCache::new(2)
     };
     let worker = cache.worker.as_ref().unwrap();

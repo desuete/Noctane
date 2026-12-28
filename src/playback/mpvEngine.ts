@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { errorMessage } from "@/services/libraryApi";
 import { perfLogEvent } from "@/services/perfApi";
-import type { AudioEngine, EngineHandlers, EngineStatus } from "./engine";
+import { playTiming, type PlayTiming, type AudioEngine, type EngineHandlers, type EngineStatus } from "./engine";
 import { settingsApi, type AudioPreferences, type AudioQuality } from "@/services/settingsApi";
 import type { PlayerTrack } from "./types";
 
@@ -10,6 +10,8 @@ import type { PlayerTrack } from "./types";
 type PlayerEvent = { playbackRequestId: string | null; generation: number } & (
   | { type: "progress"; positionMs: number; durationMs: number }
   | { type: "state"; status: EngineStatus }
+  | { type: "audioClock" }
+  | { type: "audioLevel"; db: number }
   | { type: "ended" }
   | { type: "error"; message: string }
 );
@@ -21,6 +23,7 @@ type Playback = {
   generation: number | null;
   loggedProgress: boolean;
   loggedPlaying: boolean;
+  timing?: PlayTiming;
 };
 
 type Staged = {
@@ -81,11 +84,11 @@ export class MpvEngine implements AudioEngine {
     return { clientId: this.clientId, sequence: ++this.sequence };
   }
 
-  attach(handlers: EngineHandlers): void {
+  async attach(handlers: EngineHandlers): Promise<void> {
     this.handlers = handlers;
     if (this.listening) return;
     this.listening = true;
-    void listen<PlayerEvent>("player://event", (e) => this.onEvent(e.payload));
+    await listen<PlayerEvent>("player://event", (e) => this.onEvent(e.payload));
     let received = false;
     let quality: AudioQuality | undefined;
     void listen<AudioPreferences>("settings://audio", ({ payload }) => {
@@ -110,7 +113,7 @@ export class MpvEngine implements AudioEngine {
     if (switching && event.playbackRequestId === switching.play.playbackRequestId) {
       if (event.type === "progress") switching.progress = event;
       else if (event.type === "state") switching.state = event;
-      else switching.terminal = event;
+      else if (event.type === "ended" || event.type === "error") switching.terminal = event;
       return;
     }
     if (!h || !play || event.playbackRequestId !== play.playbackRequestId) return;
@@ -120,6 +123,21 @@ export class MpvEngine implements AudioEngine {
     }
     if (play.generation !== null && event.generation !== play.generation) return;
     switch (event.type) {
+      case "audioLevel":
+        if (Number.isFinite(event.db)) h.onAudioLevel?.(event.db);
+        break;
+      case "audioClock": {
+        const now = performance.now();
+        if (play.timing) {
+          const { actionAt, clickAt } = play.timing;
+          perfLogEvent(play.playbackRequestId, play.provider, "playback.first_audio_clock", JSON.stringify({
+            generation: event.generation,
+            action_to_clock_ms: now - actionAt,
+            click_to_clock_ms: clickAt !== undefined ? now - clickAt : undefined,
+          }));
+        }
+        break;
+      }
       case "progress": {
         if (!play.loggedProgress) {
           play.loggedProgress = true;
@@ -133,42 +151,57 @@ export class MpvEngine implements AudioEngine {
         h.onProgress(event.positionMs, event.durationMs);
         break;
       }
-      case "state":
+      case "state": {
+        const received = performance.now();
         h.onStatus(event.status);
         if (event.status === "playing" && !play.loggedPlaying) {
           play.loggedPlaying = true;
+          const timing = play.timing;
           perfLogEvent(
             play.playbackRequestId,
             play.provider,
             "playback.mpv_first_playing",
-            `generation=${event.generation}${play.videoId ? ` video_id=${play.videoId}` : ""} playback_id=${play.playbackRequestId}`,
+            JSON.stringify({
+              generation: event.generation,
+              action_to_playing_ms: timing && received - timing.actionAt,
+              click_to_playing_ms: timing?.clickAt !== undefined ? received - timing.clickAt : undefined,
+            }),
           );
         }
         break;
+      }
       case "ended":
+        this.playback = null;
         h.onEnded();
         break;
       case "error":
+        this.playback = null;
         h.onError(event.message);
         break;
     }
   }
 
-  async play(track: PlayerTrack, volume: number, requestStartedAt = performance.now()): Promise<void> {
+  async play(track: PlayerTrack, volume: number, timing = playTiming()): Promise<void> {
     this.cancelCrossfade();
     const play = newPlayback(track);
     const { playbackRequestId, videoId } = play;
-    const clientToCommandDispatchMs = Math.max(0, Math.round(performance.now() - requestStartedAt));
+    play.timing = timing;
     this.playback = play;
     try {
       const request = toRequest(track);
-      const generation = await invoke<number>("player_play", {
+      const dispatchMs = performance.now() - timing.actionAt;
+      const started = invoke<number>("player_play", {
         request,
         volume,
         playbackRequestId,
-        clientToCommandDispatchMs,
+        clientToCommandDispatchMs: Math.round(dispatchMs),
         selectionOrder: this.nextSelection(),
       });
+      perfLogEvent(playbackRequestId, play.provider, "playback.dispatch", JSON.stringify({
+        click_to_action_ms: timing.clickAt !== undefined ? timing.actionAt - timing.clickAt : undefined,
+        action_to_invoke_ms: dispatchMs,
+      }));
+      const generation = await started;
       if (this.playback !== play) return;
       play.generation = generation;
       perfLogEvent(
@@ -279,7 +312,8 @@ export async function prepareMpv(): Promise<MpvEngine | null> {
   try {
     const clientId = await invoke<number | null>("player_prepare");
     return clientId == null ? null : new MpvEngine(clientId);
-  } catch {
+  } catch (error) {
+    console.warn("Could not prepare mpv:", errorMessage(error));
     return null;
   }
 }

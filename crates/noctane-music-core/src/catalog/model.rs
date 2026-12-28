@@ -208,6 +208,10 @@ pub struct CatalogTrack {
     /// MusicBrainz recording id, when known (from MusicBrainz itself or via matching).
     #[serde(default)]
     pub musicbrainz_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bpm: Option<f64>,
     pub playback: Playback,
 }
 
@@ -262,6 +266,8 @@ pub struct Genre {
 pub struct ArtistDetail {
     pub artist: CatalogArtist,
     pub top_tracks: Vec<CatalogTrack>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_artists: Vec<CatalogArtist>,
     pub albums: Vec<CatalogAlbum>,
     /// Cursor for the next page of the discography (`None` when complete).
     #[serde(default)]

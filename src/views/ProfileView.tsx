@@ -15,9 +15,8 @@ import { useLibraryStore } from "@/store/libraryStore";
 import { useRatingStore } from "@/store/ratingStore";
 import { useAuthStore } from "@/store/authStore";
 import { navigate } from "@/store/navigationStore";
-import { cn } from "@/utils/cn";
 import { pluralize } from "@/utils/format";
-import { UNKNOWN_ARTIST } from "@/library/search";
+import { formatTrackArtists } from "@/utils/trackArtists";
 import type { Track } from "@/types/music";
 import { isAuthenticatedOnline } from "@/types/auth";
 import { useShallow } from "zustand/react/shallow";
@@ -99,7 +98,7 @@ export function ProfileView({ id }: { id: string }) {
   }
 
   return (
-    <div className="lovable-profile profile-page flex h-full flex-col bg-app text-fg">
+    <div className="profile-page flex h-full flex-col">
       <div className="flex min-w-0 flex-col">
         <div className="profile-header">
           <AccountIdentity profile />
@@ -115,7 +114,7 @@ export function ProfileView({ id }: { id: string }) {
         </div>
 
         <div className="profile-summary">
-          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-line pb-4 text-sm">
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-fg-dim">
             <span><b className="text-fg">{playlists.length}</b> Playlists</span>
             <span><b className="text-fg">{Object.keys(ratings).length}</b> Ratings</span>
             <span>{pluralize(tracks.length, "song")}</span>
@@ -125,7 +124,7 @@ export function ProfileView({ id }: { id: string }) {
         </div>
 
         <div>
-          <div className="profile-tabs" role="group" aria-label="Profile sections">
+          <div className="music-tabs profile-tabs" role="group" aria-label="Profile sections">
             {TABS.map((tab) => {
               const isActive = activeTab === tab;
               const Icon = TAB_ICONS[tab];
@@ -135,15 +134,9 @@ export function ProfileView({ id }: { id: string }) {
                   type="button"
                   onClick={() => setActiveTab(tab)}
                   aria-pressed={isActive}
-                  className={cn(
-                    "app-button-motion flex min-h-10 items-center gap-2 rounded-control px-3",
-                    isActive
-                      ? "bg-accent/10 border border-accent/30 text-accent"
-                      : "bg-transparent text-fg-dim hover:bg-white/5 hover:text-fg",
-                  )}
                 >
-                  <Icon className={cn("h-4 w-4 shrink-0", isActive ? "text-accent" : "text-fg-dim")} />
-                  <span className="text-sm font-medium">{TAB_LABELS[tab]}</span>
+                  <Icon size={16} aria-hidden="true" />
+                  {TAB_LABELS[tab]}
                 </button>
               );
             })}
@@ -250,7 +243,7 @@ export function ProfileView({ id }: { id: string }) {
                         <div className="flex-1 min-w-0">
                           <div className="text-sm font-medium truncate text-fg">{track.title}</div>
                           <div className="text-xs text-fg-faint truncate">
-                            {track.artistName ?? UNKNOWN_ARTIST}
+                            {formatTrackArtists(track)}
                           </div>
                         </div>
                         <div className="flex items-center gap-1 text-accent">

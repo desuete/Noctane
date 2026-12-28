@@ -267,7 +267,7 @@ export function CatalogArtistView({ provider, id }: { provider: ProviderId; id: 
         )}
         actions={(
           <>
-            <PlaybackActions tracks={playable} emptyReason="None of this artist's tracks can be played" />
+            <PlaybackActions context={{ kind: "artist", title: artist.name, route: { page: "catalogArtist", provider, id } }} tracks={playable} emptyReason="None of this artist's tracks can be played" />
             <ExternalLink url={artist.externalUrl} label={`Open on ${PROVIDER_NAMES[artist.provider]}`} />
           </>
         )}

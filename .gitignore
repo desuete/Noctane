@@ -1,22 +1,34 @@
 # Dependencies
 node_modules/
 
-# Build output
+# Build artifacts
 dist/
 build/
-target/
-src-tauri/target/
+output/
+**/target/
+coverage/
+
+# Installers and release packages
+*.AppImage
+*.deb
+*.rpm
+*.msi
 
 # Environment and secrets
 .env
 .env.*
 !.env.example
+src-tauri/config/.env.local
 
 # Logs
 *.log
 npm-debug.log*
 pnpm-debug.log*
 yarn-debug.log*
+noctane_err.txt
+noctane_out.txt
+stderr.txt
+stdout.txt
 
 # Cache and temporary files
 .cache/
@@ -30,16 +42,24 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Local archives and test artifacts
+# Archives
 *.zip
-noctane_err.txt
-noctane_out.txt
-stderr.txt
-stdout.txt
 
-# Playwright
-/test-results/
-/playwright-report/
-/blob-report/
-/playwright/.cache/
-/playwright/.auth/
+# Test files and reports
+tests/
+test/
+__tests__/
+*.test.*
+*.spec.*
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+playwright/.auth/
+
+# Research documentation
+docs/research/
+
+# Auxiliary HTML files
+*.html
+!index.html

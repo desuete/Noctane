@@ -1393,6 +1393,11 @@ impl YouTubeMusic {
             });
         }
 
+        if value.get("error").is_some() || value.pointer("/responseContext/error").is_some() {
+            return Err(AppError::Provider(
+                "YouTube Music radio is unavailable".into(),
+            ));
+        }
         let tracks = parsed.tracks;
 
         // Parser exit diagnostic: confirms how many tracks the parser produced.
@@ -2201,9 +2206,40 @@ impl YouTubeMusic {
         Vec<CatalogTrack>,
         Vec<CatalogAlbum>,
         Option<DiscographyEndpoint>,
+        Vec<CatalogArtist>,
     )> {
         let value = self.browse(browse_id.to_string()).await?;
         let parsed = Self::parse_artist_detail_value(&value, browse_id);
+        let mut related = Vec::new();
+        for tab in Self::browse_tabs(&value).unwrap_or_default() {
+            let Some(sections) = tab
+                .pointer("/tabRenderer/content/sectionListRenderer/contents")
+                .and_then(|v| v.as_array())
+            else {
+                continue;
+            };
+            for section in sections {
+                let Some(rows) = section
+                    .pointer("/musicCarouselShelfRenderer/contents")
+                    .and_then(|v| v.as_array())
+                else {
+                    continue;
+                };
+                for row in rows {
+                    let item = &row["musicTwoRowItemRenderer"];
+                    if ytm_diag_browse_page_type(item).as_deref() != Some("MUSIC_PAGE_TYPE_ARTIST")
+                    {
+                        continue;
+                    }
+                    if let Some(artist) = Self::first_run(item, "title")
+                        .and_then(|name| Self::map_artist(item, &name))
+                        .filter(|a| a.provider_id != browse_id)
+                    {
+                        related.push(artist);
+                    }
+                }
+            }
+        }
         if ytm_diag_enabled() {
             ytm_diag_log(
                 "artist_detail.parsed",
@@ -2219,7 +2255,7 @@ impl YouTubeMusic {
                 ),
             );
         }
-        Ok(parsed)
+        Ok((parsed.0, parsed.1, parsed.2, parsed.3, parsed.4, related))
     }
 
     fn backfill_discography_artist_metadata(
@@ -2969,7 +3005,7 @@ impl crate::catalog::provider::Provider for YouTubeMusic {
         id: &str,
         _albums: &PageRequest,
     ) -> crate::error::AppResult<ArtistDetail> {
-        let (name, image_url, tracks, albums, singles_discography_endpoint) =
+        let (name, image_url, tracks, albums, singles_discography_endpoint, related_artists) =
             self.artist_detail(id).await?;
         let artist = CatalogArtist {
             key: entity_key(ProviderId::YouTubeMusic, id),
@@ -2985,6 +3021,7 @@ impl crate::catalog::provider::Provider for YouTubeMusic {
         Ok(ArtistDetail {
             artist,
             top_tracks: tracks,
+            related_artists,
             albums,
             albums_next: None,
             albums_total: None,
@@ -3331,6 +3368,9 @@ mod tests {
                     },
                 },
                 "videoId": "dQw4w9WgXcQ",
+                "playlistId": "RDAMVMdQw4w9WgXcQ",
+                "isAudioOnly": true,
+                "enablePersistentPlaylistPanel": true,
                 "contentCheckOk": true,
                 "racyCheckOk": true,
             })
@@ -5037,4 +5077,28 @@ fn capture_artist_discography_browse_live() {
             .expect("artist discography diagnostic browse should succeed when gated and online");
         assert!(value.is_object(), "response must be a JSON object");
     });
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "needs internet"]
+async fn live_radio_metadata() {
+    let provider = YouTubeMusic::new(super::http::build_client());
+    let tracks = provider.watch_next("dQw4w9WgXcQ").await.unwrap();
+    let other = tracks
+        .iter()
+        .find(|t| t.provider_id != "dQw4w9WgXcQ" && t.artist_ref.is_some() && t.duration_ms > 0)
+        .unwrap();
+    let artist = provider
+        .artist_detail(&other.artist_ref.as_ref().unwrap().id)
+        .await
+        .unwrap();
+    println!(
+        "{} radio rows, {} artist tracks, {} releases, {} related artists",
+        tracks.len(),
+        artist.2.len(),
+        artist.3.len(),
+        artist.5.len()
+    );
+    assert!(!artist.5.is_empty());
 }

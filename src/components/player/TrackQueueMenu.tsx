@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { changePlaylist } from "@/components/library/PlaylistEditor";
 import { LikeIndicator } from "@/components/library/LikeIndicator";
 import { useLibraryStore } from "@/store/libraryStore";
@@ -10,7 +10,8 @@ import { Modal } from "@/components/ui/Modal";
 import type { PlayerTrack } from "@/playback/types";
 import { usePlayerStore } from "@/store/playerStore";
 
-export function TrackQueueMenu({ title, open, onOpen, onClose, getTrack, localId, onRemove, playable = true }: {
+export function TrackQueueMenu({ title, open, onOpen, onClose, getTrack, localId, onRemove, playable = true, children }: {
+  children?: ReactNode;
   title: string;
   localId?: number;
   onRemove?: () => void;
@@ -45,6 +46,7 @@ export function TrackQueueMenu({ title, open, onOpen, onClose, getTrack, localId
         <Modal label={`Queue actions for ${title}`} className="track-queue-modal" onClose={() => { setChoosing(false); onClose(); }}>
           {(dismiss) => <div className="track-queue-menu">
             <h2>{title}</h2>
+            {children}
             {choosing && localId ? <div className="playlist-picker">
               {playlists?.map((list, index) => <Button variant="ghost" key={list.id} autoFocus={index === 0} onClick={() => {
                 void changePlaylist(libraryApi.addToPlaylist(list.id, localId), `Added to ${list.name}`);

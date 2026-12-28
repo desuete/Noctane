@@ -1,5 +1,31 @@
 .app-route { display: flex; min-height: 0; min-width: 0; flex: 1; flex-direction: column; animation: app-reveal var(--motion-page) var(--ease-ui-out); }
-.app-page-heading { color: var(--color-fg); font: 740 var(--text-display)/1.12 var(--font-display); letter-spacing: -.025em; overflow-wrap: anywhere; }
+
+/* Page surfaces sit on the shared glow. Keep the stage and transport metrics independent. */
+.app-route:not([data-page="home"]), .app-modal {
+  --page-inset: clamp(16px, 2.8vh, 30px);
+  --panel-fill: color-mix(in srgb, var(--color-fg) 4%, transparent);
+  --radius-control: 12px;
+  --radius-media: 16px;
+  --radius-panel: 20px;
+  --text-display: clamp(2rem, 2.6vw, 2.75rem);
+  --color-control: color-mix(in srgb, var(--color-fg) 15%, transparent);
+  --selected-gradient: color-mix(in srgb, var(--color-accent) 13%, transparent);
+}
+:root[data-theme="dark"] :is(.app-route:not([data-page="home"]), .app-modal) {
+  --color-surface: #12141e;
+  --color-elevated: #1c1e2b;
+  --color-hover: #252837;
+  --color-selected: #303346;
+  --color-line: var(--glass-border);
+}
+.app-page-heading, .collection-heading h1 {
+  color: var(--color-fg);
+  font: 750 var(--text-display)/1.1 var(--font-display);
+  letter-spacing: -.045em;
+  overflow-wrap: anywhere;
+}
+.app-button-motion.bg-elevated { box-shadow: inset 0 0 0 1px var(--glass-border); }
+:is(.collection-heading, .account-actions, .app-status) .app-button-motion { min-height: 42px; padding-inline: var(--space-5); }
 .app-button-motion, .app-icon-button, .media-card-action, .window-control, .topbar-arrow, .workspace-scope-button {
   transition: background-color var(--motion-feedback) var(--ease-ui-out), color var(--motion-feedback) var(--ease-ui-out), transform var(--motion-press) var(--ease-ui-out);
 }
@@ -7,8 +33,31 @@
 .app-icon-button { display: inline-grid; width: 40px; height: 40px; flex: none; place-items: center; border-radius: var(--radius-control); color: var(--color-fg-dim); }
 .app-icon-button:hover:enabled { color: var(--color-fg); background: var(--color-hover); }
 .app-input { min-width: 0; border: 1px solid var(--color-control); border-radius: var(--radius-control); background: var(--color-surface); color: var(--color-fg); }
-.app-input:focus-visible { background: var(--color-elevated); }
+.app-input:focus-visible { background-color: var(--color-elevated); }
+.settings-panel select, .collection-toolbar select {
+  appearance: none;
+  padding-right: 32px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%2396969f' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+}
+@media (forced-colors: active) {
+  .settings-panel select, .collection-toolbar select { appearance: auto; background-image: none; }
+}
 .app-status { min-width: 0; padding-block: var(--space-6); overflow-wrap: anywhere; animation: app-reveal var(--motion-page) var(--ease-ui-out); }
+.app-route:not([data-page="home"]) .app-status > .bg-elevated {
+  width: 76px;
+  height: 76px;
+  margin-bottom: var(--space-2);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-frame);
+  background: linear-gradient(145deg, var(--control-fill), var(--panel-fill));
+  box-shadow: 0 12px 48px -16px var(--active-fill);
+  color: var(--color-accent-strong);
+}
+.app-status > .bg-elevated svg { width: 34px; height: 34px; }
+.app-status h2 { font-size: 1.375rem; font-weight: 680; letter-spacing: -.03em; }
+.app-status p { text-wrap: balance; line-height: 1.55; }
 .artwork-image, .transport-play > svg { animation: fade-in var(--motion-track) var(--ease-ui-out); }
 @keyframes fade-in { from { opacity: 0; } }
 :is(.music-loading-rows span, .music-loading-hero div, .home-skeleton li span, .artwork-loading) {
@@ -82,16 +131,16 @@ html:has(dialog.app-modal[open]) .toast-viewport:not([data-modal]) { display: no
 .app-toast[data-tone="error"] svg { color: var(--color-danger); }
 .app-toast[data-tone="success"] svg { color: var(--color-success); }
 
-.lovable-profile.profile-page { min-width: 0; overflow: auto; scrollbar-width: thin; padding: var(--space-6) var(--workspace-gutter) var(--space-6); }
-.profile-page .profile-header, .account-settings-header {
+.profile-page { min-width: 0; overflow: auto; scrollbar-width: thin; padding: var(--page-inset) var(--workspace-gutter); }
+.profile-page .glass-panel { background: var(--panel-fill); }
+.profile-header, .account-settings-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--space-4);
-  padding-block: var(--space-3) var(--space-5);
-  border-bottom: 1px solid var(--color-line);
 }
+.account-settings-header { padding-block: var(--space-3) var(--space-5); border-bottom: 1px solid var(--color-line); }
 .account-identity { display: flex; align-items: center; gap: var(--space-4); flex: 1 1 17rem; min-width: 0; }
 .account-avatar {
   position: relative;
@@ -118,11 +167,12 @@ html:has(dialog.app-modal[open]) .toast-viewport:not([data-modal]) { display: no
 .account-status[data-connected="true"]::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--color-accent); vertical-align: 1px; }
 .account-identity-meta time { white-space: nowrap; }
 .account-actions { justify-content: flex-start; }
-.profile-page .profile-summary { padding-block: var(--space-4); }
-.profile-page .profile-tabs { display: flex; flex-wrap: wrap; gap: var(--space-2); margin: var(--space-4) 0; }
+.profile-summary { padding-block: var(--space-5); }
+.profile-tabs { margin-bottom: var(--space-5); }
 .profile-page .profile-content { min-height: max-content; }
 .inbox-page { display: flex; min-height: 0; flex: 1; flex-direction: column; }
-.inbox-heading { display: flex; align-items: center; gap: var(--space-3); padding: 0 0 var(--space-3); border-bottom: 1px solid var(--color-line); }
+.inbox-heading { display: flex; align-items: center; gap: var(--space-3); }
+.inbox-heading button { width: 40px; height: 40px; padding: 0; background: var(--control-fill); border-radius: 50%; }
 
 @media (max-width: 1050px) {
   .music-track-list { --track-artist-share: .66fr; --track-album-share: .7fr; --track-rating-width: 5.25rem; }
@@ -130,16 +180,19 @@ html:has(dialog.app-modal[open]) .toast-viewport:not([data-modal]) { display: no
   .music-track-row [role="group"] button { width: 1.05rem; }
 }
 
-.browse-page { min-width: 0; padding-inline: var(--workspace-gutter); }
+.browse-page { min-width: 0; padding: var(--page-inset) var(--workspace-gutter); }
 .browse-tracks { display: flex; min-height: 0; flex: 1; flex-direction: column; }
 .browse-heading { margin: 0 0 var(--space-4); }
 .browse-heading p { margin-top: var(--space-2); color: var(--color-fg-dim); font-size: var(--text-metadata); }
 
-.auth-page { display: flex; padding: var(--space-4); overflow: auto; scrollbar-width: thin; }
-.auth-card { display: grid; width: min(100%, 55rem); grid-template-columns: minmax(0, .8fr) minmax(0, 1fr); align-self: safe center; margin-inline: auto; border-radius: var(--radius-frame); }
+.auth-page { --text-display: clamp(1.75rem, 2vw, 2.125rem); display: flex; flex: 1; min-height: 0; padding: var(--page-inset) var(--workspace-gutter); overflow: auto; scrollbar-width: thin; }
+.auth-card { display: grid; width: min(100%, 55rem); grid-template-columns: minmax(0, .8fr) minmax(0, 1fr); margin: auto; border-radius: var(--radius-frame); background: var(--panel-fill); }
 .auth-intro, .auth-form { min-width: 0; padding: clamp(var(--space-4), 3vw, var(--space-8)); }
 .auth-intro { display: grid; align-content: center; }
-.auth-form { border-left: 1px solid var(--color-line); background: var(--color-elevated); border-radius: 0 var(--radius-frame) var(--radius-frame) 0; }
+.auth-form { border-left: 1px solid var(--color-line); background: var(--color-surface); border-radius: 0 var(--radius-frame) var(--radius-frame) 0; }
+@media (max-height: 820px) {
+  .auth-intro { align-content: start; padding-top: clamp(40px, 11vh, 90px); }
+}
 @media (max-width: 720px) {
   .auth-card { grid-template-columns: minmax(0, 1fr); }
   .auth-intro { display: none; }

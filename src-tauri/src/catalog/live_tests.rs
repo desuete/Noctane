@@ -36,6 +36,8 @@ fn track(id: &str, kind: PlaybackKind) -> CatalogTrack {
         license_url: None,
         isrc: None,
         musicbrainz_id: None,
+        genre: None,
+        bpm: None,
         playback: Playback {
             kind,
             reason: (kind == PlaybackKind::None).then(|| "gone".to_string()),

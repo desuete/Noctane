@@ -243,6 +243,8 @@ fn map_track(t: &Track, country: &str) -> Option<CatalogTrack> {
         license_url: None,
         isrc: t.isrc.clone().filter(|s| !s.trim().is_empty()),
         musicbrainz_id: None,
+        genre: None,
+        bpm: None,
         playback,
     })
 }

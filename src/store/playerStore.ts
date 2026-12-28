@@ -1,9 +1,12 @@
 import { toast } from "@/services/toast";
-import { create } from "zustand";
+import { create, createStore } from "zustand";
 import { catalogApi } from "@/services/catalogApi";
 import { errorMessage } from "@/services/libraryApi";
 import { perfLogEvent } from "@/services/perfApi";
-import type { CatalogTrack } from "@/types/catalog";
+import { useListeningHistoryStore } from "./listeningHistoryStore";
+import { useTasteStore } from "./tasteStore";
+import { learn } from "@/playback/taste";
+import { useSettingsStore } from "./settingsStore";
 
 // Frontend-side dedupe for YTM yt-dlp prefetch intent.
 // Backend YtDlpCache remains the source of truth for cache/in-flight deduplication and execution.
@@ -42,38 +45,22 @@ const REFILL_MAX_DELAY_MS = 30000;
 let visiblePrefetchTimer: ReturnType<typeof setTimeout> | null = null;
 let desiredVisiblePrefetch: string[] = [];
 
-// Track refill retry state
 let refillRetries = 0;
 let refillTimer: ReturnType<typeof setTimeout> | null = null;
-let refillGeneration = 0;
-let refillSeedId: string | null = null;
+let refill: { controller: AbortController; promise: Promise<void> } | null = null;
 
-// Test-only function to reset refill state between tests.
-export function __resetRefillStateForTesting(): void {
+function cancelRefill() {
+  refill?.controller.abort();
+  refill = null;
+  if (refillTimer) clearTimeout(refillTimer);
+  refillTimer = null;
   refillRetries = 0;
-  if (refillTimer) {
-    clearTimeout(refillTimer);
-    refillTimer = null;
-  }
-  refillGeneration = 0;
-  refillSeedId = null;
-  refilling = false;
 }
 
-// Cancel any pending refill retry and invalidate its context.
-// Returns the new generation number.
-function cancelRefillRetry(): number {
-  if (refillTimer) {
-    clearTimeout(refillTimer);
-    refillTimer = null;
-  }
-  refillGeneration++;
-  refillRetries = 0;
-  refillSeedId = null;
-  // Note: we deliberately do NOT reset `refilling` here.
-  // The `refilling` guard belongs to the active refill operation (if any).
-  // A stale retry's finally-block will see the generation mismatch and exit early.
-  return refillGeneration;
+export function __resetRefillStateForTesting() {
+  cancelRefill();
+  listening = null;
+  usePlayerStore.setState(usePlayerStore.getInitialState());
 }
 
 // Global scheduler priority (lower number = higher priority). P2/P3/P4 represented for future discovery.
@@ -154,6 +141,8 @@ function shouldDedupeIntent(
   cleanupRecentPrefetch(now);
   const existing = recentYtDlpPrefetch.get(videoId);
   if (existing && now - existing.at < YT_DLP_PREFETCH_DEDUPE_MS) {
+    // Let an in-flight hover inherit queue-next retries without dispatching a second request.
+    if (schedulerPriority === 1 && existing.schedulerPriority > 1 && schedulerItems.has(videoId)) return false;
     // Explicit Play/high-priority must not be suppressed by recent background.
     if (!(priority === "high" && existing.priority === "background")) {
       perfLogEvent(
@@ -231,20 +220,6 @@ function dispatchItem(item: SchedulerItem, trackBackground: boolean) {
     `video_id=${item.videoId} request_id=${requestId} source=${item.source} priority=P${item.priority} pending=${counts.pending} active_background=${counts.active_background}`,
   );
 
-  const done = () => {
-    clearRetryTimer(item);
-    item.ipcSettled = true;
-    if (trackBackground) {
-      dispatchedBackground.delete(item.videoId);
-      // Remove from active queue state; recent-intent memory handles 1500ms dedupe semantics.
-      schedulerItems.delete(item.videoId);
-      drainBackgroundScheduler();
-    } else {
-      // P0/P1 immediate dispatches are not budget-tracked; clear settled item to allow
-      // future intents (e.g. explicit Play override) subject to dedupe semantics.
-      if (schedulerItems.get(item.videoId) === item) schedulerItems.delete(item.videoId);
-    }
-  };
   let retryScheduled = false;
   void catalogApi
     .prefetchYtDlp(item.videoId, requestId, item.source)
@@ -259,7 +234,8 @@ function dispatchItem(item: SchedulerItem, trackBackground: boolean) {
       // exponential backoff so the first upcoming track is not abandoned when both prefetch
       // permits are temporarily occupied. Explicit Play (P0) is never retried here and never
       // waits on background prefetch capacity.
-      if (disposition === "busy" && item.priority === 1 && item.busyRetries < P1_BUSY_MAX_RETRIES) {
+      if (disposition === "busy" && item.priority === 1 && item.busyRetries < P1_BUSY_MAX_RETRIES
+        && schedulerItems.get(item.videoId) === item) {
         retryScheduled = true;
         item.busyRetries++;
         item.state = "pending";
@@ -281,17 +257,21 @@ function dispatchItem(item: SchedulerItem, trackBackground: boolean) {
         recentYtDlpPrefetch.delete(item.videoId);
       }
     })
-    .catch((e) => {
-      const message = e instanceof Error ? e.message : String(e);
+    .catch(() => {
       perfLogEvent(
         requestId,
         "youtubemusic",
         "ytm.prefetch_ipc_failure",
-        `video_id=${item.videoId} request_id=${requestId} source=${item.source} error=${message}`,
+        `video_id=${item.videoId} request_id=${requestId} source=${item.source}`,
       );
     })
     .finally(() => {
-      if (!retryScheduled) done();
+      item.ipcSettled = true;
+      if (!retryScheduled && schedulerItems.get(item.videoId) === item) schedulerItems.delete(item.videoId);
+      if (trackBackground) {
+        dispatchedBackground.delete(item.videoId);
+        drainBackgroundScheduler();
+      }
     });
 }
 
@@ -612,27 +592,32 @@ export function scheduleHoverYtDlpPrefetch(videoId: string, source: "hover" | "f
 const QUEUE_PREFETCH_AHEAD = 2;
 let lastQueuePrefetchKey = "";
 export function prefetchUpcomingYtmTracks(queue: PlayerTrack[], index: number) {
-  const key = `${index}:${queue.map((t) => t.id).join("|")}`;
-  if (key === lastQueuePrefetchKey) return;
-  lastQueuePrefetchKey = key;
-
-  let requested = 0;
-  for (let offset = 1; offset <= QUEUE_PREFETCH_AHEAD && requested < QUEUE_PREFETCH_AHEAD; offset++) {
-    const next = queue[index + offset];
-    if (!next) break;
+  const repeat = usePlayerStore.getState().repeat;
+  const upcoming = new Set<string>();
+  for (let offset = 1; offset <= QUEUE_PREFETCH_AHEAD && repeat !== "one" && queue.length; offset++) {
+    const next = queue[repeat === "all" ? (index + offset) % queue.length : index + offset];
+    if (!next || next.id === queue[index]?.id) continue;
     const source = next.source;
-    if (source.kind === "catalog" && source.provider === "youtubemusic") {
-      // queue_next bypasses hover scheduling/limits so hover cannot starve it.
-      requestYtDlpPrefetch(source.providerId, "background", "queue_next");
-      requested++;
+    if (source.kind === "catalog" && source.provider === "youtubemusic") upcoming.add(source.providerId);
+  }
+  // Also cancel retries whose Busy response is still on its way from Rust.
+  for (const [id, item] of schedulerItems) {
+    if (item.priority === 1 && !upcoming.has(id)) {
+      removeWorkItem(id);
+      recentYtDlpPrefetch.delete(id);
     }
   }
+  const key = [...upcoming].join("|");
+  if (key === lastQueuePrefetchKey) return;
+  lastQueuePrefetchKey = key;
+  for (const id of upcoming) requestYtDlpPrefetch(id, "background", "queue_next");
 }
-import type { AudioEngine } from "@/playback/engine";
+
+import { playTiming, type AudioEngine } from "@/playback/engine";
 import { HtmlEngine, readStoredVolume, storeVolume } from "@/playback/htmlEngine";
 import { prepareMpv } from "@/playback/mpvEngine";
-import type { PlayerTrack } from "@/playback/types";
-import { recommendTracks, toPlayerTracks, trackToSeed } from "@/playback/recommendations";
+import type { PlaybackContext, PlayerTrack } from "@/playback/types";
+import { recommendTracks, recordingKeys } from "@/playback/recommendations";
 
 export type PlayerStatus = "idle" | "loading" | "playing" | "paused" | "error";
 export type RepeatMode = "off" | "all" | "one";
@@ -648,8 +633,14 @@ const AUTOREFILL_COUNT = 10;
 
 interface PlayerState {
   queue: PlayerTrack[];
-  /** The queue in its original order, used to undo shuffle. */
+  /** Immutable selection. Queue entries outside this and recommendations are manual. */
   original: PlayerTrack[];
+  context: PlaybackContext | null;
+  recommendations: Map<PlayerTrack, string>;
+  dismissed: Set<string>;
+  round: number;
+  refillStatus: "idle" | "loading" | "empty" | "error" | "cleared";
+  refreshRecommendations: () => void;
   index: number;
   status: PlayerStatus;
   error: string | null;
@@ -665,7 +656,7 @@ interface PlayerState {
   engine: "mpv" | "html" | null;
   /** Selects and attaches the playback engine before the first explicit Play request. */
   prepareEngine: () => void;
-  playQueue: (tracks: PlayerTrack[], startIndex?: number, options?: { shuffle?: boolean }) => void;
+  playQueue: (tracks: PlayerTrack[], startIndex?: number, options?: { shuffle?: boolean; context?: PlaybackContext }) => void;
   toggle: () => void;
   next: () => void;
   previous: () => void;
@@ -693,6 +684,9 @@ interface Progress {
 /** Playback position lives in its own store so ticking doesn't re-render the queue UI. */
 export const useProgressStore = create<Progress>(() => ({ positionMs: 0, durationMs: 0 }));
 
+// Transient samples only. Even identical readings (including silence) indicate a live meter.
+export const audioLevels = createStore<{ db: number | null }>(() => ({ db: null }));
+
 function shuffled<T>(items: T[]): T[] {
   const a = [...items];
   for (let i = a.length - 1; i > 0; i--) {
@@ -705,16 +699,50 @@ function shuffled<T>(items: T[]): T[] {
 let engine: AudioEngine | null = null;
 let enginePromise: Promise<AudioEngine> | null = null;
 let loadToken = 0;
+let starting = false;
 let consecutiveFailures = 0;
 let skipTimer: ReturnType<typeof setTimeout> | undefined;
-/** The last track ended and nothing followed it, so play must start it again. */
-let finished = false;
-/** Autoplay refill in progress - prevents duplicate refill requests. */
 let autoplayVersion = 0;
 let savedAutoplay = true;
 let autoplayWrites = Promise.resolve();
 let volumeVersion = 0;
-let refilling = false;
+let listening: { track: PlayerTrack; owner: string; context: PlaybackContext | null } | null = null;
+
+function beginListening(track: PlayerTrack | null, context: PlaybackContext | null) {
+  listening = !track || useSettingsStore.getState().privateSession ? null
+    : { track, context: usePlayerStore.getState().original.includes(track) ? context : null, owner: useTasteStore.getState().owner };
+}
+
+function finishListening(completed: boolean) {
+  const entry = listening;
+  listening = null;
+  if (!entry || useSettingsStore.getState().privateSession) return;
+  const { track, context, owner } = entry;
+  const { positionMs, durationMs } = useProgressStore.getState();
+  const quick = positionMs < 15000 && (!durationMs || positionMs < durationMs * 0.25);
+  try {
+    const outcome = completed ? "completed" : quick ? "skipped" : "played";
+    const taste = useTasteStore.getState();
+    if (taste.status === "ready" && taste.owner === owner) {
+      const collection = context?.kind === "album" || context?.kind === "playlist" ? context.kind : undefined;
+      void taste.save({ activity: learn(taste.profile.activity, [track], outcome, collection) }, false);
+    }
+    useListeningHistoryStore.getState().finish(track, outcome);
+  } catch (error) {
+    toast("Could not save listening preferences: " + errorMessage(error), "error");
+  }
+}
+
+function playable(track: PlayerTrack) {
+  return track.source.kind === "local" ? !!track.source.filePath : track.source.kind === "catalog" && track.source.playback === "full";
+}
+
+function withoutUpcomingRecommendations({ queue, index, recommendations }: PlayerState) {
+  const kept = queue.filter((track, i) => i <= index || !recommendations.has(track));
+  const reasons = new Map(recommendations);
+  for (const track of queue.slice(index + 1)) reasons.delete(track);
+  return { queue: kept, recommendations: reasons };
+}
 
 /** The provider play being measured, for providers that require every play reported. */
 let activePlay: { providerId: string; releaseId: string | null } | null = null;
@@ -748,6 +776,15 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     starting: boolean;
   };
   let transition: PendingTransition | null = null;
+
+  // Going back or looping can turn an already played suggestion into an upcoming one.
+  function queuePosition(index: number) {
+    const state = get();
+    if (index < state.index && (!state.autoplay || state.repeat !== "off")) {
+      return { index, ...withoutUpcomingRecommendations({ ...state, index }) };
+    }
+    return { index };
+  }
 
   function upcomingIndex({ index, queue, repeat }: PlayerState): number {
     if (index < 0 || !queue.length || repeat === "one") return -1;
@@ -806,10 +843,12 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       transition = null;
       loadToken++;
       clearTimeout(skipTimer);
-      finished = false;
       finishReport("naturalEnd");
+      finishListening(true);
+      beginListening(candidate.to, get().context);
+      cancelRefill();
+      set({ ...queuePosition(candidate.index), finished: false, refillStatus: "idle" });
       const { queue, autoplay } = get();
-      set({ index: candidate.index });
       useProgressStore.setState({ positionMs: 0, durationMs: candidate.to.durationMs });
       prefetchUpcomingYtmTracks(queue, candidate.index);
       if (autoplay && queue.length - candidate.index - 1 <= AUTOREFILL_THRESHOLD) void get().ensureQueueHasTracks();
@@ -821,16 +860,18 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
   function ensureEngine(): Promise<AudioEngine> {
     enginePromise ??= (async () => {
       const chosen: AudioEngine = (await prepareMpv()) ?? new HtmlEngine();
-      chosen.attach({
+      await chosen.attach({
         onProgress: (positionMs, durationMs) => {
           const track = get().queue[get().index];
           useProgressStore.setState({ positionMs, durationMs: durationMs > 0 ? durationMs : (track?.durationMs ?? 0) });
           considerTransition(positionMs, durationMs);
         },
+        onAudioLevel: (db) => audioLevels.setState({ db }),
         onStatus: (status) => {
           const current = get().status;
           if (status === "playing") {
             consecutiveFailures = 0;
+            if (!listening) beginListening(currentTrack(get()), get().context);
             set({ status: "playing", error: null });
           } else if (status === "paused" && (current === "playing" || current === "loading")) {
             set({ status: "paused" });
@@ -850,45 +891,45 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
           if (track) fail(track, message);
         },
       });
-      await chosen.setVolume(get().volume).catch(() => {});
+      // Play sends the latest volume with the track. Only the event listener must be ready.
       engine = chosen;
       set({ engine: chosen.kind });
       return chosen;
-    })();
+    })().catch((error) => {
+      enginePromise = null;
+      throw error;
+    });
     return enginePromise;
   }
 
   /** Starts the current queue entry on the engine. */
-  async function startCurrent(requestStartedAt = performance.now()) {
+  async function startCurrent(timing = playTiming()) {
     const track = get().queue[get().index];
     if (!track) return;
+    waiting = null;
     const token = ++loadToken;
+    cancelRefill();
+    if (get().refillStatus !== "idle" && get().refillStatus !== "cleared") set({ refillStatus: "idle" });
+    starting = true;
     cancelTransition();
     clearTimeout(skipTimer);
     // The previous play ends here (before its position is reset below).
     finishReport("userSkipped");
-    finished = false;
-    set({ status: "loading", error: null });
+    finishListening(false);
+    if (get().status !== "loading" || get().finished) set({ status: "loading", error: null, finished: false });
     useProgressStore.setState({ positionMs: 0, durationMs: track.durationMs });
 
     try {
-      const eng = await ensureEngine();
+      const eng = engine ?? await ensureEngine();
       if (token !== loadToken) return;
 
       // Play owns the selected track's extraction so Skip can cancel it. Only prefetch upcoming tracks.
-      const playing = eng.play(track, get().volume, requestStartedAt);
+      const playing = eng.play(track, get().volume, timing);
       prefetchUpcomingYtmTracks(get().queue, get().index);
       await playing;
-      if (token !== loadToken) return;
+      if (token !== loadToken || get().status === "error") return;
       if (get().muted) void eng.setMuted(true).catch(() => {});
       beginReport(track);
-
-      const trackProvider = track.source.kind === "catalog" ? track.source.provider : null;
-      perfLogEvent(crypto.randomUUID(),
-        trackProvider,
-        "playback.track_started",
-        JSON.stringify({ id: track.id, title: track.title, artist: track.artistName, provider: trackProvider }),
-      );
 
       // If autoplay is on and queue is getting low, start refilling in background.
       const { autoplay, queue, index } = get();
@@ -897,68 +938,160 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       }
     } catch (e) {
       // A newer request replaced this one: not a failure.
-      if (token !== loadToken) return;
+      if (token !== loadToken || get().status === "error") return;
       fail(track, errorMessage(e));
+    } finally {
+      if (token === loadToken) starting = false;
     }
   }
 
   function fail(track: PlayerTrack, reason: string) {
+    listening = null;
     consecutiveFailures++;
     set({ status: "error", error: `Couldn't play "${track.title}": ${reason}` });
     const { index, queue, repeat } = get();
     const hasNext = index < queue.length - 1 || repeat === "all";
     // Skipping ahead only helps when this one track is the problem. A network failure
     // would hit every track, so show it instead of burning through the queue.
-    const trackSpecific = !reason.startsWith("Network error") && !reason.includes("network connection");
-    if (trackSpecific && hasNext && consecutiveFailures <= MAX_AUTO_SKIPS && repeat !== "one") {
+    const trackSpecific = !/^(?:Audio engine: )?Network error/.test(reason) && !reason.includes("network connection");
+    if (trackSpecific && consecutiveFailures <= MAX_AUTO_SKIPS && repeat !== "one") {
       const token = loadToken;
-      skipTimer = setTimeout(() => token === loadToken && get().next(), 1500);
+      const skip = () => {
+        if (token !== loadToken || get().status !== "error") return;
+        skipTimer = setTimeout(() => {
+          if (token === loadToken && get().status === "error") advance();
+        }, 1500);
+      };
+      if (hasNext) skip();
+      else if (get().autoplay) void get().ensureQueueHasTracks().then(skip);
     }
   }
 
   function advance(): boolean {
     const { index, queue, repeat } = get();
     if (queue.length === 0) return false;
-    if (index < queue.length - 1) set({ index: index + 1 });
-    else if (repeat === "all") set({ index: 0 });
+    if (index < queue.length - 1) set({ index: index + 1, status: "loading", error: null });
+    else if (repeat === "all") set({ ...queuePosition(0), status: "loading", error: null });
     else return false;
     void startCurrent();
     return true;
   }
 
-  function handleEnded() {
+  let waiting: { ended: boolean; ready: () => void } | null = null;
+
+  function continueQueue(ended: boolean) {
     cancelTransition();
-    finishReport("naturalEnd");
-    if (get().repeat === "one") {
-      void startCurrent();
-    } else if (!advance()) {
-      // No more tracks in queue. If autoplay is on, try to extend first.
-      const { autoplay } = get();
-      if (autoplay) {
-        const token = loadToken;
-        void get().ensureQueueHasTracks().then(() => {
-          if (token !== loadToken) return;
-          const { queue, index } = get();
-          if (queue.length > index + 1) {
-            set({ index: index + 1, finished: false, status: "loading" });
-            void startCurrent();
-          } else {
-            finished = true;
-            set({ status: "paused" });
-            useProgressStore.setState({ positionMs: 0 });
-          }
-        });
-      } else {
-        finished = true;
-        set({ status: "paused" });
-        useProgressStore.setState({ positionMs: 0 });
+    if (ended) {
+      finishReport("naturalEnd");
+      finishListening(true);
+      if (get().repeat === "one") {
+        void startCurrent();
+        return;
       }
     }
+    if (advance()) return;
+    if (!currentTrack(get())) return;
+    const token = loadToken;
+    const stop = () => {
+      if (!ended) void engine?.pause().catch(() => {});
+      set({ status: "paused", finished: ended });
+      if (ended) useProgressStore.setState({ positionMs: 0 });
+    };
+    if (!get().autoplay || get().refillStatus === "cleared" || get().repeat !== "off") return stop();
+    const ready = () => {
+      if (waiting?.ready !== ready || token !== loadToken) return;
+      if (ended && (refill || refillTimer) && get().index === get().queue.length - 1) return;
+      waiting = null;
+      if (!advance()) stop();
+    };
+    waiting = { ended, ready };
+    if (ended) set({ status: "loading" });
+    if (refillTimer) cancelRefill();
+    void get().ensureQueueHasTracks().then(ready);
+  }
+
+  function handleEnded() {
+    continueQueue(true);
+  }
+
+  function applyAutoplay(autoplay: boolean) {
+    cancelRefill();
+    set({ autoplay, refillStatus: "idle", ...(!autoplay && withoutUpcomingRecommendations(get())) });
+    if (autoplay && currentTrack(get())) void get().ensureQueueHasTracks().then(waiting?.ready);
+    else waiting?.ready();
+  }
+
+  function fill(refresh = false): Promise<void> {
+    const state = get();
+    const current = currentTrack(state);
+    if (!state.autoplay || !current || state.repeat !== "off" || state.refillStatus === "cleared") return Promise.resolve();
+    if (refill) return refill.promise;
+    if (!refresh && (refillTimer || state.queue.length - state.index - 1 > AUTOREFILL_THRESHOLD)) return Promise.resolve();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const exclude = new Set(state.dismissed);
+    for (const t of state.queue) for (const key of recordingKeys(t)) exclude.add(key);
+    const tail = refresh ? withoutUpcomingRecommendations(state).queue.at(-1)! : state.queue.at(-1)!;
+    const promise = recommendTracks({
+      current, tail, continuingRadio: state.recommendations.has(current),
+      original: state.original, context: state.context, exclude, signal,
+      limit: AUTOREFILL_COUNT, round: state.round,
+    }).then((results) => {
+      if (signal.aborted || currentTrack(get()) !== current) return;
+      // Re-read after I/O: edits made while fetching always win.
+      const live = get();
+      const blocked = new Set(live.dismissed);
+      for (const t of live.queue) for (const key of recordingKeys(t)) blocked.add(key);
+      const next = refresh ? withoutUpcomingRecommendations(live) : live;
+      const dismissed = new Set(live.dismissed);
+      if (refresh) {
+        for (const t of live.queue.slice(live.index + 1)) {
+          if (live.recommendations.has(t)) for (const key of recordingKeys(t)) dismissed.add(key);
+        }
+      }
+      const queue = [...next.queue];
+      const recommendations = new Map(next.recommendations);
+      for (const { track, reason } of results) {
+        const keys = recordingKeys(track);
+        if (!playable(track) || keys.some((key) => blocked.has(key))) continue;
+        keys.forEach((key) => blocked.add(key));
+        const entry = { ...track };
+        queue.push(entry);
+        recommendations.set(entry, reason);
+      }
+      refillRetries = 0;
+      const added = queue.length - next.queue.length;
+      set({ ...(added > 0 && { queue, recommendations, dismissed }), round: live.round + 1,
+        refillStatus: added > 0 ? "idle" : "empty" });
+      perfLogEvent(crypto.randomUUID(), null, "queue.extended", JSON.stringify({ added }));
+    }).catch(() => {
+      if (signal.aborted || currentTrack(get()) !== current) return;
+      set({ refillStatus: "error" });
+      if (refillRetries < REFILL_MAX_RETRIES) {
+        const delay = Math.min(REFILL_MAX_DELAY_MS, REFILL_BASE_DELAY_MS * 2 ** refillRetries++);
+        refillTimer = setTimeout(() => {
+          refillTimer = null;
+          void fill(refresh).then(waiting?.ready);
+        }, delay);
+      } else {
+        refillRetries = 0;
+      }
+    }).finally(() => {
+      if (refill?.controller === controller) refill = null;
+    });
+    refill = { controller, promise };
+    set({ refillStatus: "loading" });
+    return promise;
   }
 
   return {
     queue: [],
     original: [],
+    context: null,
+    recommendations: new Map(),
+    dismissed: new Set(),
+    round: 0,
+    refillStatus: "idle",
     index: -1,
     status: "idle",
     error: null,
@@ -976,82 +1109,77 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
     },
 
     playQueue: (tracks, startIndex = 0, options) => {
-      const requestStartedAt = performance.now();
-      // Last line of defence: anything that isn't a local file or a full-length catalog
-      // track (e.g. stale data from an older version) never enters the queue.
-      const accepted = tracks.filter(
-        (t) => t.source.kind === "local" || (t.source.kind === "catalog" && t.source.playback === "full"),
-      );
-      if (accepted.length === 0) return;
-      if (accepted.length !== tracks.length) {
-        startIndex = Math.max(0, accepted.findIndex((t) => t.id === tracks[startIndex]?.id));
-        tracks = accepted;
-      }
-      const wantShuffle = options?.shuffle ?? false;
-      const start = Math.min(Math.max(startIndex, 0), tracks.length - 1);
+      const timing = playTiming();
+      const state = get();
       consecutiveFailures = 0;
-      // Invalidate any pending refill retry since we're replacing the queue.
-      cancelRefillRetry();
-      if (wantShuffle) {
-        // "Shuffle" starts from a random track.
-        const first = Math.floor(Math.random() * tracks.length);
-        const rest = shuffled(tracks.filter((_, i) => i !== first));
-        set({ original: tracks, queue: [tracks[first], ...rest], index: 0, shuffle: true });
-      } else {
-        set({ original: tracks, queue: tracks, index: start, shuffle: false });
+      if (tracks === state.queue && !options) {
+        if (!tracks[startIndex]) return;
+        set({ ...queuePosition(startIndex), status: "loading", error: null });
+        void startCurrent(timing);
+        return;
       }
-      const s = get();
-      prefetchUpcomingYtmTracks(s.queue, s.index);
-      void startCurrent(requestStartedAt);
+      const accepted = tracks.filter(playable);
+      if (!accepted.length) return;
+      const selected = Number.isInteger(startIndex) ? Math.min(Math.max(0, startIndex), tracks.length - 1) : 0;
+      const index = Math.min(accepted.length - 1, tracks.slice(0, selected).filter(playable).length);
+      // A repeated playlist slot still needs its own identity when moved or removed.
+      const original = accepted.map((track) => ({ ...track }));
+      const context: PlaybackContext = options?.context ?? (original.length === 1
+        ? { kind: "track", title: original[0].title } : { kind: "playlist", title: "Queue" });
+      const shuffle = options?.shuffle ?? false;
+      let queue = shuffle ? shuffled(original) : original;
+      if (context.kind === "artist") {
+        const history = useListeningHistoryStore.getState().tracks;
+        const recent = new Map(history.map((t, i) => [t.id, history.length - i]));
+        if (!shuffle) queue = [...original].sort((a, b) => (recent.get(a.id) ?? 0) - (recent.get(b.id) ?? 0));
+        if (state.autoplay && state.repeat === "off") queue = queue.slice(0, 2);
+      }
+      cancelRefill();
+      set({ original, context, queue, shuffle, index: shuffle || context.kind === "artist" ? 0 : index,
+        dismissed: new Set(), recommendations: new Map(), round: 0, refillStatus: "idle", status: "loading", error: null });
+      void startCurrent(timing);
     },
 
     toggle: () => {
       const { status, queue, index } = get();
-      if (status === "playing" || status === "loading") {
-        void engine?.pause().catch(() => {});
+      const ended = waiting?.ended;
+      waiting = null;
+      if (ended) {
+        set({ status: "paused", finished: true });
+        useProgressStore.setState({ positionMs: 0 });
+      } else if (status === "loading" && starting) {
+        // A pending load unpauses mpv on submission. Cancel it and restart on Resume.
+        ++loadToken;
+        starting = false;
+        void engine?.stop().catch((error) => toast(errorMessage(error), "error"));
+        set({ status: "paused", finished: true });
+      } else if (status === "playing" || status === "loading") {
+        const token = loadToken;
+        void engine?.pause().catch((error) => {
+          if (token === loadToken) {
+            set({ status });
+            toast(errorMessage(error), "error");
+          }
+        });
         set({ status: "paused" });
-      } else if (status === "paused" && !finished) {
-        void engine?.resume().catch(() => {});
+      } else if (status === "paused" && !get().finished) {
+        void engine?.resume().catch((error) => toast(errorMessage(error), "error"));
       } else if (queue[index]) {
         void startCurrent();
       }
     },
 
-    next: () => {
-      cancelTransition();
-      // Invalidate any pending refill retry since the track is changing.
-      cancelRefillRetry();
-      if (!advance()) {
-        // Nothing left to play. If autoplay is on, try to extend.
-        const { autoplay } = get();
-        if (autoplay) {
-          const token = loadToken;
-          void get().ensureQueueHasTracks().then(() => {
-            if (token !== loadToken) return;
-            const { queue, index } = get();
-            if (queue.length > index + 1) {
-              set({ index: index + 1, finished: false, status: "loading" });
-              void startCurrent();
-            } else {
-              void engine?.pause().catch(() => {});
-              set({ status: "paused" });
-            }
-          });
-        } else {
-          void engine?.pause().catch(() => {});
-          set({ status: "paused" });
-        }
-      }
-    },
+    next: () => continueQueue(waiting?.ended ?? false),
 
     previous: () => {
+      if (waiting?.ended) set({ finished: true });
+      waiting = null;
       cancelTransition();
-      // Invalidate any pending refill retry since the track is changing.
-      cancelRefillRetry();
       const { index, queue } = get();
+      if (index < 0) return;
       // Like most players: restart the song unless it has only just begun.
       if (useProgressStore.getState().positionMs > 3000 || index === 0) {
-        if (queue[index] && (get().status === "error" || finished)) {
+        if (queue[index] && (get().status === "error" || get().finished)) {
           void startCurrent();
         } else {
           void engine?.seek(0).catch(() => {});
@@ -1059,11 +1187,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         }
         return;
       }
-      set({ index: index - 1 });
+      set({ ...queuePosition(index - 1), status: "loading", error: null });
       void startCurrent();
     },
 
     seek: (ms) => {
+      if (waiting?.ended) set({ status: "paused", finished: true });
+      waiting = null;
       cancelTransition();
       void engine?.seek(ms).catch(() => {});
       useProgressStore.setState({ positionMs: Math.max(0, ms) });
@@ -1093,18 +1223,24 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
       set({ muted });
     },
 
-    cycleRepeat: () => set((s) => ({ repeat: s.repeat === "off" ? "all" : s.repeat === "all" ? "one" : "off" })),
+    cycleRepeat: () => {
+      const state = get();
+      const repeat = state.repeat === "off" ? "all" : state.repeat === "all" ? "one" : "off";
+      cancelRefill();
+      set({ repeat, ...withoutUpcomingRecommendations(state), refillStatus: "idle" });
+      if (waiting?.ended && repeat === "one") void startCurrent();
+      else waiting?.ready();
+      if (repeat === "off") void fill();
+    },
 
     toggleShuffle: () => {
-      const { shuffle, queue, original, index } = get();
-      const current = queue[index];
-      if (!shuffle) {
-        const rest = shuffled(queue.filter((_, i) => i !== index));
-        set({ shuffle: true, original: queue, queue: current ? [current, ...rest] : queue, index: current ? 0 : index });
-      } else {
-        const at = current ? original.indexOf(current) : -1;
-        set({ shuffle: false, queue: original, index: at >= 0 ? at : index });
-      }
+      const { queue, original, index, shuffle } = get();
+      const remaining = new Set(queue.slice(index + 1));
+      const ordered = original.filter((t) => remaining.has(t));
+      const slots = new Set(ordered);
+      const replacement = shuffle ? ordered : shuffled(ordered);
+      let i = 0;
+      set({ shuffle: !shuffle, queue: queue.map((t, at) => at > index && slots.has(t) ? replacement[i++] : t) });
     },
 
     restoreAutoplay: async () => {
@@ -1115,318 +1251,142 @@ export const usePlayerStore = create<PlayerState>((set, get) => {
         if (autoplayVersion !== version || value == null) return;
         if (value !== "0" && value !== "1") throw new Error("Invalid saved autoplay value");
         savedAutoplay = value === "1";
-        if (!savedAutoplay) cancelRefillRetry();
-        set({ autoplay: savedAutoplay });
+        applyAutoplay(savedAutoplay);
       } catch (error) {
         toast(`Could not restore autoplay: ${String(error)}`, "error");
       }
     },
 
     setAutoplay: (enabled) => {
-      if (!enabled) cancelRefillRetry();
-      set({ autoplay: enabled });
+      applyAutoplay(enabled);
       const version = ++autoplayVersion;
       autoplayWrites = autoplayWrites.then(async () => {
         await catalogApi.setProviderSetting("queue.autoplay", enabled ? "1" : "0");
         savedAutoplay = enabled;
       }).catch((error) => {
         if (version !== autoplayVersion) return;
-        if (!savedAutoplay) cancelRefillRetry();
-        set({ autoplay: savedAutoplay });
+        applyAutoplay(savedAutoplay);
         toast(`Could not save autoplay: ${String(error)}`, "error");
       });
     },
 
-    /** Add tracks to the queue. If position is given, insert there; otherwise append. */
     addTracks: (tracks, position) => {
-      const accepted = tracks.filter(
-        (t) => t.source.kind === "local" || (t.source.kind === "catalog" && t.source.playback === "full"),
-      );
-      // Stage 7 diagnostic: confirm addTracks actually inserts into the queue.
-      perfLogEvent(crypto.randomUUID(), null, "queue.addTracks", JSON.stringify({
-        requested: tracks.length,
-        accepted: accepted.length,
-        position: position ?? "append",
-        ids: accepted.map((t) => t.id),
-      }));
-      if (accepted.length === 0) return;
-      set((state) => {
-        const insertAt = position !== undefined ? Math.min(Math.max(position, 0), state.queue.length) : state.queue.length;
-        const newQueue = [...state.queue];
-        newQueue.splice(insertAt, 0, ...accepted);
-        const newIndex = insertAt <= state.index ? state.index + accepted.length : state.index;
-        const original = state.shuffle ? [...state.original] : newQueue;
-        if (state.shuffle) {
-          const anchor = state.original.indexOf(state.queue[insertAt - 1]);
-          original.splice(position === undefined ? original.length : anchor + 1, 0, ...accepted);
-        }
-        return { queue: newQueue, original, index: newIndex };
+      const state = get();
+      const scheduled = new Map(state.queue.slice(state.index + 1)
+        .filter((t) => !state.recommendations.has(t)).map((t) => [t.id, t]));
+      const seen = new Set<string>();
+      const moved = new Set<PlayerTrack>();
+      const accepted: PlayerTrack[] = [];
+      for (const track of tracks) {
+        if (!playable(track) || seen.has(track.id)) continue;
+        seen.add(track.id);
+        const existing = scheduled.get(track.id);
+        if (existing && position === undefined) continue;
+        if (existing) moved.add(existing);
+        accepted.push({ ...track });
+      }
+      if (!accepted.length) return;
+      const taste = useTasteStore.getState();
+      if (taste.status === "ready" && !useSettingsStore.getState().privateSession) {
+        const added = accepted.filter((track) => !scheduled.has(track.id));
+        if (added.length) void taste.save({ activity: learn(taste.profile.activity, added, "queued") }, false);
+      }
+      const keys = new Set(accepted.flatMap(recordingKeys));
+      const recommendations = new Map(state.recommendations);
+      const queue = state.queue.filter((track, i) => {
+        if (i > state.index && moved.has(track)) return false;
+        if (i <= state.index || !recommendations.has(track) || !recordingKeys(track).some((k) => keys.has(k))) return true;
+        recommendations.delete(track);
+        return false;
       });
-      const s = get();
-      prefetchUpcomingYtmTracks(s.queue, s.index);
+      const firstSmart = queue.findIndex((t, i) => i > state.index && recommendations.has(t));
+      const end = firstSmart < 0 ? queue.length : firstSmart;
+      const at = Math.max(state.index + 1, Math.min(Number.isInteger(position) ? position! : end, end));
+      queue.splice(at, 0, ...accepted);
+      set({ queue, recommendations });
+      waiting?.ready();
     },
 
     /** Remove the track at the given index from the queue. */
     removeTrack: (index) => {
       const state = get();
-      if (index < 0 || index >= state.queue.length) return;
-      const removedTrack = state.queue[index];
-      const affectsCurrentOrUpcoming = index <= state.index;
-      set((state) => {
-        if (index < 0 || index >= state.queue.length) return state;
-        const newQueue = [...state.queue];
-        newQueue.splice(index, 1);
-        let newIndex = state.index;
-        if (index < state.index) newIndex = state.index - 1;
-        else if (index === state.index) newIndex = Math.min(newIndex, newQueue.length - 1);
-        const originalIndex = state.original.indexOf(state.queue[index]);
-        const original = state.shuffle ? state.original.filter((_, i) => i !== originalIndex) : newQueue;
-        return { queue: newQueue, original, index: newIndex };
+      if (!Number.isInteger(index) || index < 0 || index >= state.queue.length) return;
+      const wrap = index === state.index && index === state.queue.length - 1 && state.repeat === "all" && index > 0;
+      const replaceCurrent = index === state.index && (index < state.queue.length - 1 || wrap)
+        && (state.status === "playing" || state.status === "loading");
+      const queue = [...state.queue];
+      const [removed] = queue.splice(index, 1);
+      const recommendations = new Map(state.recommendations);
+      recommendations.delete(removed);
+      const dismissed = new Set([...state.dismissed, ...recordingKeys(removed)]);
+      if (index === state.index) {
+        waiting = null;
+        cancelRefill();
+      }
+      set({ queue, recommendations, dismissed,
+        index: wrap ? 0 : index < state.index ? state.index - 1 : Math.min(state.index, queue.length - 1),
+        ...(index === state.index && { finished: false, status: replaceCurrent ? "loading" as const : "idle" as const,
+          refillStatus: "idle" as const, error: null }),
+        ...(!queue.length && { original: [], context: null }),
       });
-      // Invalidate any pending refill retry if the removal affects current/upcoming tracks.
-      if (affectsCurrentOrUpcoming) {
-        cancelRefillRetry();
-      }
-      // Clean up any pending scheduler item for the removed track so its retry timer
-      // cannot fire and dispatch IPC for a track no longer in the queue.
-      if (
-        removedTrack &&
-        removedTrack.source.kind === "catalog" &&
-        removedTrack.source.provider === "youtubemusic"
-      ) {
-        const item = schedulerItems.get(removedTrack.source.providerId);
-        if (item && item.state === "pending") {
-          removeWorkItem(removedTrack.source.providerId);
-        }
-      }
       const s = get();
       if (index === state.index) {
-        if (s.queue[s.index] && (state.status === "playing" || state.status === "loading")) {
+        if (replaceCurrent) {
           void startCurrent();
         } else {
           loadToken++;
+          starting = false;
           clearTimeout(skipTimer);
           finishReport("userSkipped");
-          finished = false;
+          finishListening(false);
           void engine?.stop().catch((error) => console.warn("Could not stop the removed track:", errorMessage(error)));
-          set({ status: "idle", error: null });
           useProgressStore.setState({ positionMs: 0, durationMs: s.queue[s.index]?.durationMs ?? 0 });
         }
       }
-      prefetchUpcomingYtmTracks(s.queue, s.index);
+      if (index > state.index) void fill();
     },
 
-    /** Move a track from one position to another (drag-and-drop reordering). */
-    moveTrack: (fromIndex, toIndex) => {
+    moveTrack: (from, to) => {
       const state = get();
-      if (fromIndex < 0 || fromIndex >= state.queue.length || toIndex < 0 || toIndex >= state.queue.length) return;
-      const affectsCurrentOrUpcoming = fromIndex <= state.index || toIndex <= state.index;
-      set((state) => {
-        if (fromIndex < 0 || fromIndex >= state.queue.length || toIndex < 0 || toIndex >= state.queue.length) return state;
-        const newQueue = [...state.queue];
-        const [track] = newQueue.splice(fromIndex, 1);
-        newQueue.splice(toIndex, 0, track);
-        let newIndex = state.index;
-        if (state.index === fromIndex) newIndex = toIndex;
-        else if (state.index > fromIndex && state.index <= toIndex) newIndex = state.index - 1;
-        else if (state.index < fromIndex && state.index >= toIndex) newIndex = state.index + 1;
-        return { queue: newQueue, index: newIndex };
-      });
-      // Invalidate any pending refill retry if the move affects current/upcoming tracks.
-      if (affectsCurrentOrUpcoming) {
-        cancelRefillRetry();
-      }
-      const s = get();
-      prefetchUpcomingYtmTracks(s.queue, s.index);
+      if (!Number.isInteger(from) || !Number.isInteger(to) || !state.queue[from] || !state.queue[to] || from === to) return;
+      const queue = [...state.queue];
+      const [track] = queue.splice(from, 1);
+      queue.splice(to, 0, track);
+      const index = state.index === -1 ? -1 : queue.indexOf(state.queue[state.index]);
+      // Moving a suggestion into the selected music pins it as a manual choice.
+      const recommendations = new Map(state.recommendations);
+      if (recommendations.has(track) && !recommendations.has(state.queue[to])) recommendations.delete(track);
+      if (!recommendations.has(track) && recommendations.has(state.queue[to])) return;
+      const changed = from <= state.index || to <= state.index;
+      if (changed) cancelRefill();
+      set({ queue, index, recommendations, ...(changed && { refillStatus: "idle" as const }) });
     },
 
-    /** Remove all tracks after the currently playing one. */
     clearUpcoming: () => {
+      cancelRefill();
       const state = get();
-      const removedTracks = state.queue.slice(state.index + 1);
-      set((state) => {
-        const queue = state.queue.slice(0, state.index + 1);
-        if (!state.shuffle) return { queue, original: queue };
-        const counts = new Map<PlayerTrack, number>();
-        for (const track of queue) counts.set(track, (counts.get(track) ?? 0) + 1);
-        const original = state.original.filter((track) => {
-          const count = counts.get(track) ?? 0;
-          if (!count) return false;
-          counts.set(track, count - 1);
-          return true;
-        });
-        return { queue, original };
-      });
-      // Invalidate any pending refill retry since upcoming tracks are cleared.
-      cancelRefillRetry();
-      // Clean up pending scheduler items for removed upcoming tracks.
-      for (const track of removedTracks) {
-        if (track.source.kind === "catalog" && track.source.provider === "youtubemusic") {
-          const item = schedulerItems.get(track.source.providerId);
-          if (item && item.state === "pending") {
-            removeWorkItem(track.source.providerId);
-          }
-        }
-      }
-      const s = get();
-      prefetchUpcomingYtmTracks(s.queue, s.index);
+      const { recommendations } = withoutUpcomingRecommendations(state);
+      const queue = state.queue.slice(0, state.index + 1);
+      set({ queue, recommendations, refillStatus: "cleared", ...(!queue.length && { context: null, original: [] }) });
+      waiting?.ready();
     },
 
-    /** Ensure the queue has enough tracks when autoplay is on. Called when queue runs low. */
-    ensureQueueHasTracks: async () => {
-      if (refilling) return;
-      refilling = true;
-
-      // Capture the current refill generation and seed track ID.
-      // If either changes before we complete, this refill attempt is stale.
-      const myGeneration = refillGeneration;
-      const { queue, index, autoplay } = get();
-      if (!autoplay) {
-        refilling = false;
-        return;
-      }
-      const remaining = queue.length - index - 1;
-      if (remaining > AUTOREFILL_THRESHOLD) {
-        refilling = false;
-        return;
-      }
-
-      const current = queue[index];
-      if (!current) {
-        refilling = false;
-        return;
-      }
-
-      // Build exclude set from current queue.
-      const exclude = new Set(queue.map((t) => t.id));
-
-      const seed = trackToSeed(current);
-      const mySeedId = current.id;
-      // Record the seed ID for this refill attempt so retries can validate against it.
-      refillSeedId = mySeedId;
-
-      let recommended: CatalogTrack[] = [];
-      try {
-        recommended = await recommendTracks(seed, { exclude, limit: AUTOREFILL_COUNT });
-
-        // Verify this refill is still current (not invalidated by queue changes).
-        if (refillGeneration !== myGeneration || refillSeedId !== mySeedId) {
-          return; // Stale refill - queue/seed has changed, don't add tracks.
-        }
-
-        // Reset retry counter on success.
-        refillRetries = 0;
-        if (refillTimer) {
-          clearTimeout(refillTimer);
-          refillTimer = null;
-        }
-
-        // Stage 5/6 diagnostic: how many survived recommendation filtering and
-        // how many survived conversion to PlayerTrack objects.
-        perfLogEvent(crypto.randomUUID(),
-          current.source.kind === "catalog" ? current.source.provider : null,
-          "queue.recommend_result", JSON.stringify({
-            seed_id: current.id,
-            recommended_count: Array.isArray(recommended) ? recommended.length : 0,
-            recommended_ids: Array.isArray(recommended) ? recommended.map((t) => t.key) : [],
-          }));
-        const playerTracks = Array.isArray(recommended) ? toPlayerTracks(recommended) : [];
-        perfLogEvent(crypto.randomUUID(),
-          current.source.kind === "catalog" ? current.source.provider : null,
-          "queue.toPlayerTracks", JSON.stringify({
-            recommended_count: Array.isArray(recommended) ? recommended.length : 0,
-            player_track_count: playerTracks.length,
-            ids: playerTracks.map((t) => t.id),
-          }));
-
-        if (playerTracks.length > 0) {
-          const { queue } = get();
-          const newTotal = queue.length + playerTracks.length;
-          set((s) => ({ queue: [...s.queue, ...playerTracks], original: [...s.original, ...playerTracks] }));
-          const s = get();
-          prefetchUpcomingYtmTracks(s.queue, s.index);
-          perfLogEvent(crypto.randomUUID(),
-            current.source.kind === "catalog" ? current.source.provider : null,
-            "queue.extended", JSON.stringify({ added: playerTracks.length, new_total: newTotal, seed_id: current.id }));
-        } else {
-          // Stage 7 diagnostic: nothing was inserted, so the queue stays empty.
-          perfLogEvent(crypto.randomUUID(),
-            current.source.kind === "catalog" ? current.source.provider : null,
-            "queue.refill_noop", JSON.stringify({ seed_id: current.id, reason: "no_player_tracks" }));
-        }
-      } catch (error) {
-        // Verify this refill is still current before scheduling a retry.
-        if (refillGeneration !== myGeneration || refillSeedId !== mySeedId) {
-          return; // Stale refill - don't schedule retry for a different context.
-        }
-
-        // Recommendation request failed (network/provider error).
-        // Log the error and schedule a retry with exponential backoff.
-        const message = error instanceof Error ? error.message : String(error);
-        perfLogEvent(crypto.randomUUID(),
-          current.source.kind === "catalog" ? current.source.provider : null,
-          "queue.recommend_error", JSON.stringify({
-            seed_id: current.id,
-            error: message,
-            attempt: refillRetries + 1,
-            max_retries: REFILL_MAX_RETRIES,
-          }));
-
-        if (refillRetries < REFILL_MAX_RETRIES) {
-          refillRetries++;
-          const delay = Math.min(
-            REFILL_BASE_DELAY_MS * Math.pow(2, refillRetries - 1),
-            REFILL_MAX_DELAY_MS,
-          );
-          // Capture the generation at the time of scheduling this retry.
-          const retryGeneration = refillGeneration;
-          const retrySeedId = refillSeedId;
-          refillTimer = setTimeout(() => {
-            refillTimer = null;
-            // Verify the retry is still valid before proceeding.
-            if (refillGeneration !== retryGeneration || refillSeedId !== retrySeedId) {
-              return; // Stale retry - context has been invalidated.
-            }
-            // Reset refilling guard so the retry can proceed.
-            refilling = false;
-            // Retry the refill.
-            void get().ensureQueueHasTracks();
-          }, delay);
-          perfLogEvent(crypto.randomUUID(),
-            current.source.kind === "catalog" ? current.source.provider : null,
-            "queue.refill_retry_scheduled", JSON.stringify({
-              seed_id: current.id,
-              retry: refillRetries,
-              delay_ms: delay,
-            }));
-          return; // Don't set refilling = false yet, retry will handle it.
-} else {
-          // Max retries exceeded - give up on this refill attempt.
-          perfLogEvent(crypto.randomUUID(),
-            current.source.kind === "catalog" ? current.source.provider : null,
-            "queue.refill_failed", JSON.stringify({
-              seed_id: current.id,
-              reason: "max_retries_exceeded",
-            }));
-          refillRetries = 0;
-          // Invalidate this refill context so a fresh call can proceed.
-          cancelRefillRetry();
-          // Ensure refilling guard is reset since we're giving up on this attempt.
-          refilling = false;
-        }
-      } finally {
-      // Only reset refilling if no retry is scheduled AND this is still the current generation.
-      if (!refillTimer && refillGeneration === myGeneration) {
-        refilling = false;
-      }
-    }
+    refreshRecommendations: () => {
+      cancelRefill();
+      set({ refillStatus: "idle" });
+      void fill(true).then(waiting?.ready);
     },
+
+    ensureQueueHasTracks: () => fill(),
   };
 });
 
 usePlayerStore.subscribe((state, previous) => {
   if (state.queue !== previous.queue || state.index !== previous.index || state.repeat !== previous.repeat) {
     invalidateChangedTransition(state);
+    if (state.status !== "loading" || currentTrack(state) === currentTrack(previous)) {
+      prefetchUpcomingYtmTracks(state.queue, state.index);
+    }
   }
 });
 

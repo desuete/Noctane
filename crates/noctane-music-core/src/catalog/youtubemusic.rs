@@ -30,6 +30,9 @@ pub fn watch_next_body(video_id: &str) -> serde_json::Value {
             },
         },
         "videoId": video_id,
+        "playlistId": format!("RDAMVM{video_id}"),
+        "isAudioOnly": true,
+        "enablePersistentPlaylistPanel": true,
         "contentCheckOk": true,
         "racyCheckOk": true,
     })
@@ -82,12 +85,27 @@ pub struct ParsedWatchNext {
 }
 
 pub fn parse_watch_next(value: &serde_json::Value) -> ParsedWatchNext {
-    let contents = secondary_results_array(value);
+    let contents = value
+        .pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")
+        .and_then(|tabs| tabs.as_array())
+        .and_then(|tabs| tabs.iter().find_map(|tab| {
+            tab.pointer("/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents")
+                .and_then(|rows| rows.as_array()).map(Vec::as_slice)
+        }))
+        .or_else(|| secondary_results_array(value));
     let raw_item_count = contents.map(|a| a.len()).unwrap_or(0);
     let mut tracks = Vec::new();
     if let Some(contents) = contents {
         for item in contents {
-            if let Some(renderer) = item
+            if let Some(panel) = item.get("playlistPanelVideoRenderer").or_else(|| {
+                item.pointer(
+                    "/playlistPanelVideoWrapperRenderer/primaryRenderer/playlistPanelVideoRenderer",
+                )
+            }) {
+                if let Some(track) = panel_track(panel) {
+                    tracks.push(track);
+                }
+            } else if let Some(renderer) = item
                 .get("compactVideoRenderer")
                 .or_else(|| item.get("musicResponsiveListItemRenderer"))
             {
@@ -104,6 +122,45 @@ pub fn parse_watch_next(value: &serde_json::Value) -> ParsedWatchNext {
         tracks,
         raw_item_count,
     }
+}
+
+fn panel_track(row: &serde_json::Value) -> Option<CatalogTrack> {
+    if row.get("unplayableText").is_some() || row["isPlayable"] == false {
+        return None;
+    }
+    let title = first_run(row, "title")?;
+    let id = row.get("videoId")?.as_str()?.trim();
+    if title.trim().is_empty() || id.is_empty() {
+        return None;
+    }
+    let mut track = song_with_id(row, &title, id.to_owned());
+    track.artist_name =
+        first_run(row, "shortBylineText").or_else(|| first_run(row, "longBylineText"));
+    if let Some(runs) = row
+        .pointer("/longBylineText/runs")
+        .and_then(|v| v.as_array())
+    {
+        track.artist_ref = first_artist_ref_from_runs(runs);
+        for run in runs {
+            if let Some(id) = run
+                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                .and_then(|v| v.as_str())
+                .filter(|id| id.starts_with("MPREb_"))
+            {
+                track.album_title = run["text"].as_str().map(str::to_owned);
+                track.album_ref = Some(EntityRef {
+                    provider: track.provider,
+                    id: id.into(),
+                });
+                break;
+            }
+        }
+    }
+    track.duration_ms = first_run(row, "lengthText")
+        .and_then(|s| parse_duration(&s))
+        .and_then(|s| s.checked_mul(1000))
+        .unwrap_or(0);
+    Some(track)
 }
 
 use crate::catalog::model::{
@@ -440,22 +497,14 @@ pub fn duration_ms(renderer: &serde_json::Value) -> Option<u64> {
 
 pub fn parse_duration(s: &str) -> Option<u64> {
     let parts: Vec<&str> = s.split(':').collect();
-    match parts.len() {
-        2 => parts[0]
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .map(|m| m * 60)
-            .and_then(|m| parts[1].trim().parse::<u64>().ok().map(|s| m + s)),
-        3 => parts[0]
-            .trim()
-            .parse::<u64>()
-            .ok()
-            .map(|h| h * 3600)
-            .and_then(|h| parts[1].trim().parse::<u64>().ok().map(|m| h + m * 60))
-            .and_then(|hm| parts[2].trim().parse::<u64>().ok().map(|s| hm + s)),
-        _ => None,
+    if !(2..=3).contains(&parts.len()) {
+        return None;
     }
+    parts.iter().try_fold(0_u64, |total, part| {
+        total
+            .checked_mul(60)?
+            .checked_add(part.trim().parse().ok()?)
+    })
 }
 
 pub fn classify_item(renderer: &serde_json::Value) -> (String, ItemKind) {
@@ -550,6 +599,10 @@ pub fn map_song(renderer: &serde_json::Value, title: &str) -> Option<CatalogTrac
         .map(|s| s.to_string())
         .or_else(|| watch_endpoint_in_flex(renderer, 0))
         .or_else(|| nested_watch_endpoint_video_id(renderer))?;
+    Some(song_with_id(renderer, title, video_id))
+}
+
+fn song_with_id(renderer: &serde_json::Value, title: &str, video_id: String) -> CatalogTrack {
     let video_id_clone = video_id.clone();
 
     // Title: top-level title first, then flexColumns[0] (home feed layout).
@@ -561,7 +614,7 @@ pub fn map_song(renderer: &serde_json::Value, title: &str) -> Option<CatalogTrac
     let artist_ref = flex_artist_ref(renderer);
     let artist_credits = flex_artist_credits(renderer);
 
-    Some(CatalogTrack {
+    CatalogTrack {
         key: entity_key(ProviderId::YouTubeMusic, &video_id),
         provider: ProviderId::YouTubeMusic,
         provider_id: video_id,
@@ -582,8 +635,10 @@ pub fn map_song(renderer: &serde_json::Value, title: &str) -> Option<CatalogTrac
         license_url: None,
         isrc: None,
         musicbrainz_id: None,
+        genre: None,
+        bpm: None,
         playback: Playback::full(),
-    })
+    }
 }
 
 pub fn map_artist(renderer: &serde_json::Value, name: &str) -> Option<CatalogArtist> {
@@ -967,6 +1022,9 @@ mod tests {
                     },
                 },
                 "videoId": "dQw4w9WgXcQ",
+                "playlistId": "RDAMVMdQw4w9WgXcQ",
+                "isAudioOnly": true,
+                "enablePersistentPlaylistPanel": true,
                 "contentCheckOk": true,
                 "racyCheckOk": true,
             })
@@ -1273,6 +1331,7 @@ mod tests {
 
     #[test]
     fn parse_duration_parses_m_s_h_m_s_and_rejects_invalid_or_empty() {
+        assert_eq!(parse_duration("18446744073709551615:12"), None);
         assert_eq!(parse_duration("3:45"), Some(225));
         assert_eq!(parse_duration("1:02:03"), Some(3723));
         assert_eq!(parse_duration(" 02 : 05 "), Some(125));
@@ -2387,6 +2446,8 @@ mod tests {
             license_url: None,
             isrc: None,
             musicbrainz_id: None,
+            genre: None,
+            bpm: None,
             playback: Playback::full(),
         }];
         let mut artists_v: Vec<CatalogArtist> = Vec::new();
@@ -2712,6 +2773,33 @@ mod tests {
             renderer["title"] = serde_json::json!({ "runs": [{ "text": t }] });
         }
         serde_json::json!({ wrapper: renderer })
+    }
+
+    #[test]
+    fn parses_music_radio_panel_and_skips_unavailable_rows() {
+        let row = serde_json::json!({
+            "videoId":"song", "title":{"runs":[{"text":"Track"}]},
+            "lengthText":{"runs":[{"text":"3:24"}]},
+            "longBylineText":{"runs":[
+                {"text":"Artist","navigationEndpoint":{"browseEndpoint":{"browseId":"UCartist"}}},
+                {"text":"Album","navigationEndpoint":{"browseEndpoint":{"browseId":"MPREb_album"}}}
+            ]}
+        });
+        let value = serde_json::json!({"contents":{"singleColumnMusicWatchNextResultsRenderer":{
+            "tabbedRenderer":{"watchNextTabbedResultsRenderer":{"tabs":[{"tabRenderer":{"content":{
+                "musicQueueRenderer":{"content":{"playlistPanelRenderer":{"contents":[
+                    {"playlistPanelVideoRenderer":row},
+                    {"playlistPanelVideoRenderer":{"videoId":"blocked","title":{"runs":[{"text":"X"}]},"isPlayable":false}}
+                ]}}}
+            }}}]}}
+        }}});
+        let parsed = parse_watch_next(&value);
+        assert_eq!(parsed.raw_item_count, 2);
+        assert_eq!(parsed.tracks.len(), 1);
+        let track = &parsed.tracks[0];
+        assert_eq!(track.duration_ms, 204000);
+        assert_eq!(track.artist_ref.as_ref().unwrap().id, "UCartist");
+        assert_eq!(track.album_ref.as_ref().unwrap().id, "MPREb_album");
     }
 
     #[test]

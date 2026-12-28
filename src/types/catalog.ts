@@ -52,6 +52,8 @@ export interface CatalogTrack {
   isrc: string | null;
   /** MusicBrainz recording id, when known. */
   musicbrainzId: string | null;
+  genre?: string | null;
+  bpm?: number | null;
   playback: Playback;
 }
 
@@ -146,6 +148,7 @@ export interface DiscographyEndpoint {
 export interface ArtistDetail {
   artist: CatalogArtist;
   topTracks: CatalogTrack[];
+  relatedArtists?: CatalogArtist[];
   albums: CatalogAlbum[];
   /** Cursor for the rest of the discography, null when it is complete. */
   albumsNext: string | null;
@@ -228,6 +231,11 @@ export const PROVIDER_NAMES: Record<ProviderId, string> = {
 /** Discord Rich Presence settings. Stored in provider_settings as JSON under "discord.settings".
  * clientId is intentionally absent — it is a build-time constant on the backend. */
 export interface DiscordSettings {
+  statusLine: "artist" | "track" | "album";
+  showArtistBadge: boolean;
+  showWhenPaused: boolean;
+  listenButton: boolean;
+  downloadButton: boolean;
   enabled: boolean;
   showTitle: boolean;
   showArtist: boolean;
@@ -246,6 +254,11 @@ export interface DiscordSettings {
 }
 
 export const DEFAULT_DISCORD_SETTINGS: DiscordSettings = {
+  statusLine: "artist",
+  showArtistBadge: true,
+  showWhenPaused: true,
+  listenButton: false,
+  downloadButton: false,
   enabled: false,
   showTitle: true,
   showArtist: true,

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use futures_util::future::join_all;
 use reqwest::Client;
 use serde::{de::DeserializeOwned, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 
 use super::cache;
 use super::config::{self, KeyringStore, ProviderConfig, SecretStore};
@@ -45,6 +45,61 @@ const STREAM_UNAVAILABLE: &str = "This track's audio stream isn't available righ
 /// Tracks per provider for each "load more" request.
 const MORE_TRACKS_LIMIT: u32 = 25;
 
+type StreamSlot = Arc<OnceCell<AppResult<(ResolvedPlayback, Instant)>>>;
+
+#[test]
+fn provider_cache_rejects_bad_urls_and_respects_the_earliest_signed_expiry() {
+    for bad in [
+        "file:///etc/hosts",
+        "https://example.test/a?expire=1",
+        "https://example.test/a?Expires=bad",
+    ] {
+        assert!(stream_deadline(bad).is_err());
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let deadline = stream_deadline(&format!(
+        "https://example.test/a?expire={}&Expires={}",
+        now + 800,
+        now + 90
+    ))
+    .unwrap();
+    assert!(deadline > Instant::now());
+    assert!(deadline <= Instant::now() + Duration::from_secs(60));
+}
+
+fn stream_deadline(url: &str) -> AppResult<Instant> {
+    let invalid =
+        || AppError::Provider("The provider returned an invalid or expired stream.".into());
+    let url = reqwest::Url::parse(url).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid());
+    }
+    let start = Instant::now();
+    let mut ttl = Duration::from_secs(300);
+    for (key, value) in url.query_pairs() {
+        if key.eq_ignore_ascii_case("expire") || key.eq_ignore_ascii_case("expires") {
+            let expiry = std::time::UNIX_EPOCH
+                .checked_add(Duration::from_secs(value.parse().map_err(|_| invalid())?))
+                .ok_or_else(invalid)?;
+            let remaining = expiry
+                .duration_since(std::time::SystemTime::now())
+                .ok()
+                .and_then(|duration| duration.checked_sub(Duration::from_secs(30)))
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(invalid)?;
+            ttl = ttl.min(remaining);
+        }
+    }
+    Ok(start + ttl)
+}
+
 pub struct Catalog {
     client: Client,
     registry: Registry,
@@ -53,10 +108,7 @@ pub struct Catalog {
     /// Deduplicates concurrent searches for the same query so only one provider
     /// round-trip happens even if multiple callers ask simultaneously.
     search_dedup: std::sync::Mutex<HashMap<String, Arc<Notify>>>,
-    /// Caches resolved stream URLs so repeated plays of the same track don't
-    /// repeat the provider network round-trip. Entries expire after 5 minutes.
-    stream_cache:
-        std::sync::Mutex<HashMap<(ProviderId, String), (ResolvedPlayback, std::time::Instant)>>,
+    stream_cache: std::sync::Mutex<HashMap<(ProviderId, String), StreamSlot>>,
 }
 
 /// Collects one provider call's outcome into a status while keeping any data.
@@ -337,7 +389,10 @@ impl Catalog {
         if self.config.snapshot().is_enabled(id) {
             Ok(())
         } else {
-            Err(AppError::Provider(format!("{} is turned off in Settings", self.registry.get(id).meta().name)))
+            Err(AppError::Provider(format!(
+                "{} is turned off in Settings",
+                self.registry.get(id).meta().name
+            )))
         }
     }
 
@@ -367,13 +422,7 @@ impl Catalog {
         Ok((p, s))
     }
 
-    /// Gets related/watch-next tracks from YouTube Music for a given video ID.
     pub async fn watch_next(&self, provider: ProviderId, id: &str) -> AppResult<Vec<CatalogTrack>> {
-        if provider != ProviderId::YouTubeMusic {
-            return Err(AppError::Provider(
-                "watch_next is only supported for YouTube Music".into(),
-            ));
-        }
         let (p, s) = self.ready_provider(provider)?;
         p.watch_next(&s, id, 20).await
     }
@@ -406,6 +455,7 @@ impl Catalog {
     }
 
     fn clear_feeds(&self) {
+        self.stream_cache.lock().unwrap().clear();
         // Integrated invalidation: preserves legacy clear_feeds behavior and applies corrected
         // snapshot invalidation (including versioned album keys such as v3:album:*).
         let _ = self.db.with(|c| cache::clear_feeds_integrated(c));
@@ -713,10 +763,16 @@ impl Catalog {
         }
         let settings = self.config.snapshot();
         if self.registry.ready(&settings).is_empty() {
-            return Err(AppError::Provider("No music providers are enabled and configured.".into()));
+            return Err(AppError::Provider(
+                "No music providers are enabled and configured.".into(),
+            ));
         }
         let providers = self.registry.ready(&settings);
-        let scope = providers.iter().map(|provider| provider.meta().id.as_str()).collect::<Vec<_>>().join("+");
+        let scope = providers
+            .iter()
+            .map(|provider| provider.meta().id.as_str())
+            .collect::<Vec<_>>()
+            .join("+");
         let key = if scope == ProviderId::YouTubeMusic.as_str() {
             format!("search:{}", normalize(&query))
         } else {
@@ -1096,48 +1152,79 @@ impl Catalog {
     /// Resolved stream URLs are cached for 5 minutes so repeated plays of the same track
     /// don't repeat the provider network round-trip.
     pub async fn playback(&self, provider: ProviderId, id: &str) -> AppResult<ResolvedPlayback> {
-        let (p, s) = self.ready_provider(provider)?;
-        let cache_key = (provider, id.to_string());
+        self.playback_with_cache(provider, id)
+            .await
+            .map(|(stream, _)| stream)
+    }
 
-        // Check cache first
+    pub(crate) fn reject_stream(&self, provider: ProviderId, id: &str, rejected: &str) {
+        let mut cache = self.stream_cache.lock().unwrap();
+        let key = (provider, id.to_owned());
+        if matches!(cache.get(&key).and_then(|slot| slot.get()), Some(Ok((stream, _))) if stream.url == rejected)
         {
-            let cache = self.stream_cache.lock().unwrap();
-            if let Some((resolved, fetched_at)) = cache.get(&cache_key) {
-                if fetched_at.elapsed() < Duration::from_secs(300) {
-                    return Ok(resolved.clone());
-                }
-            }
+            cache.remove(&key);
         }
+    }
 
+    pub(crate) async fn playback_with_cache(
+        &self,
+        provider: ProviderId,
+        id: &str,
+    ) -> AppResult<(ResolvedPlayback, bool)> {
+        let (p, s) = self.ready_provider(provider)?;
         if !p.meta().capabilities.stream {
             return Err(AppError::Provider(format!(
                 "{} only provides metadata, not audio",
                 p.meta().name
             )));
         }
-        let resolved = p.resolve_stream(&s, id).await;
-        self.record(
-            provider,
-            &resolved
-                .as_ref()
-                .map(|_| ())
-                .map_err(|e| e.message().to_string()),
-        );
-        let resolved = resolved?;
-        // Belt and braces: nothing but a full-length stream may leave this function.
-        if resolved.kind != PlaybackKind::Full {
-            return Err(AppError::Provider(
-                "Only full-length tracks can be played".into(),
-            ));
-        }
-
-        // Cache the result
-        {
+        let key = (provider, id.to_owned());
+        let slot = {
             let mut cache = self.stream_cache.lock().unwrap();
-            cache.insert(cache_key, (resolved.clone(), std::time::Instant::now()));
+            let now = Instant::now();
+            if let Some(Ok((stream, deadline))) = cache.get(&key).and_then(|slot| slot.get()) {
+                if now < *deadline {
+                    return Ok((stream.clone(), true));
+                }
+            }
+            cache.retain(|_, slot| match slot.get() {
+                Some(Ok((_, deadline))) => now < *deadline,
+                Some(Err(_)) => false,
+                None => Arc::strong_count(slot) > 1,
+            });
+            cache.entry(key.clone()).or_default().clone()
+        };
+        // A cancelled initializer leaves the cell available to the next waiter.
+        let result = slot
+            .get_or_init(|| async {
+                let resolved = p.resolve_stream(&s, id).await;
+                self.record(
+                    provider,
+                    &resolved
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|e| e.message().to_string()),
+                );
+                let resolved = resolved?;
+                if resolved.kind != PlaybackKind::Full {
+                    return Err(AppError::Provider(
+                        "Only full-length tracks can be played".into(),
+                    ));
+                }
+                let deadline = stream_deadline(&resolved.url)?;
+                Ok((resolved, deadline))
+            })
+            .await;
+        if result.is_err() {
+            let mut cache = self.stream_cache.lock().unwrap();
+            if cache
+                .get(&key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &slot))
+            {
+                cache.remove(&key);
+            }
         }
-
-        Ok(resolved)
+        result.clone().map(|(stream, _)| (stream, false))
     }
 
     /// Reports a finished play to providers that require it. A no-op elsewhere.
@@ -1160,7 +1247,9 @@ impl Catalog {
     /// Saves a key-value setting to the provider_settings table.
     pub fn set_provider_setting(&self, key: &str, value: &str) -> AppResult<()> {
         if key != "queue.autoplay" || !matches!(value, "0" | "1") {
-            return Err(AppError::Provider("Unsupported preference or invalid value.".into()));
+            return Err(AppError::Provider(
+                "Unsupported preference or invalid value.".into(),
+            ));
         }
         config::write_flag(&self.db, key, Some(value))
     }
@@ -1171,8 +1260,14 @@ impl Catalog {
         if key != "queue.autoplay" {
             return Err(AppError::Provider("Unsupported preference.".into()));
         }
-        self.db.with(|conn| Ok(conn.query_row(
-            "SELECT value FROM provider_settings WHERE key = ?1", [key], |row| row.get(0),
-        ).optional()?))
+        self.db.with(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM provider_settings WHERE key = ?1",
+                    [key],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
     }
 }

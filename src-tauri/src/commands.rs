@@ -194,7 +194,9 @@ pub fn get_track_lyrics(db: State<'_, Db>, track_id: i64) -> AppResult<Option<St
         return Ok(None);
     }
     let mut lyrics = String::new();
-    std::fs::File::open(sidecar)?.take(512 * 1024).read_to_string(&mut lyrics)?;
+    std::fs::File::open(sidecar)?
+        .take(512 * 1024)
+        .read_to_string(&mut lyrics)?;
     Ok(Some(lyrics))
 }
 
@@ -262,9 +264,13 @@ pub struct CacheDiskStatus<T> {
 }
 
 fn cache_disk_bytes(root: &std::path::Path) -> AppResult<u64> {
-    walkdir::WalkDir::new(root).follow_links(false).follow_root_links(false).into_iter()
+    walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .follow_root_links(false)
+        .into_iter()
         .try_fold(0u64, |total, entry| {
-            let entry = entry.map_err(|error| AppError::Io(format!("Could not measure cache usage: {error}")))?;
+            let entry = entry
+                .map_err(|error| AppError::Io(format!("Could not measure cache usage: {error}")))?;
             if !entry.file_type().is_file() {
                 return Ok(total);
             }
@@ -286,10 +292,13 @@ pub async fn cache_get_status(
     let db = db.inner().clone();
     let root = paths.root.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(CacheDiskStatus { status: crate::audio_cache::get_cache_status(&db)?, disk_bytes: cache_disk_bytes(&root)? })
+        Ok(CacheDiskStatus {
+            status: crate::audio_cache::get_cache_status(&db)?,
+            disk_bytes: cache_disk_bytes(&root)?,
+        })
     })
-        .await
-        .map_err(|e| AppError::Provider(format!("cache status task failed: {e}")))?
+    .await
+    .map_err(|e| AppError::Provider(format!("cache status task failed: {e}")))?
 }
 
 /// Sets cache limit (finite bytes or unlimited). Persists setting; does not interrupt playback.
@@ -372,7 +381,10 @@ pub async fn artwork_cache_get_status(
     let db = db.inner().clone();
     let root = paths.root.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        Ok(CacheDiskStatus { status: crate::artwork_cache::get_artwork_cache_status(&db)?, disk_bytes: cache_disk_bytes(&root)? })
+        Ok(CacheDiskStatus {
+            status: crate::artwork_cache::get_artwork_cache_status(&db)?,
+            disk_bytes: cache_disk_bytes(&root)?,
+        })
     })
     .await
     .map_err(|e| AppError::Provider(format!("artwork cache status task failed: {e}")))?
@@ -426,7 +438,8 @@ pub async fn artwork_cache_clear(
     tauri::async_runtime::spawn_blocking(move || {
         use crate::artwork_cache::{self, InvalidationOutcome};
         let keys = db.with(|conn| {
-            let mut query = conn.prepare("SELECT cache_key FROM artwork_entries WHERE entry_state = 'ready'")?;
+            let mut query =
+                conn.prepare("SELECT cache_key FROM artwork_entries WHERE entry_state = 'ready'")?;
             let rows = query.query_map([], |row| row.get::<_, String>(0))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;

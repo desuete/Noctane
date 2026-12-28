@@ -50,6 +50,7 @@ cd -- "${0%/*}"
 checked=0
 for arg do
     case "$arg" in
+        --no-warnings) exit 2 ;;
         --check-formats) checked=1 ;;
         '%(.{url,http_headers,available_at})j') projection=1 ;;
         'youtube:player_client=visionos;skip=hls,dash') clients=visionos_direct ;;
@@ -58,10 +59,18 @@ for arg do
     esac
 done
 test "${projection:-0}" = "1"
-test "${clients:-}" = "combined" || { test "$clients" = "visionos_direct" && test "$checked" = "0"; }
+test "${clients:-}" = "combined" || test "$clients" = "visionos_direct"
 echo "$vid $checked" >> calls
 echo "$vid $clients" >> clients
 case "$vid" in
+    throttled) if [ ! -f "$vid.json" ]; then
+        echo 'WARNING: [youtube] Unable to download webpage: HTTP Error 429: Too Many Requests' >&2
+        echo "ERROR: [youtube] Sign in to confirm you're not a bot" >&2
+        exit 1
+    fi ;;
+    challenge) echo "ERROR: Sign in to confirm you're not a bot" >&2; exit 1 ;;
+    private) echo 'ERROR: Private video. Sign in to view it' >&2; exit 1 ;;
+    noaudio) echo 'ERROR: Requested format is not available' >&2; exit 1 ;;
     fallback) if [ "$clients" = "visionos_direct" ]; then
         echo 'ERROR: Requested format is not available' >&2
         exit 1
@@ -163,19 +172,26 @@ impl Drop for Fixture {
 type Requests = Arc<StdMutex<Vec<(String, u16)>>>;
 type Deadlines = Arc<StdMutex<HashMap<String, SystemTime>>>;
 
-async fn serve(listener: TcpListener, requests: Requests, deadlines: Deadlines) {
-    // One second of 8 kHz 16-bit mono PCM. A quiet square wave gives mpv actual samples to decode.
+// One second of 8 kHz mono PCM per amplitude.
+fn wav(amplitudes: &[i16]) -> Vec<u8> {
+    let size = amplitudes.len() as u32 * 16000;
     let mut wav = b"RIFF".to_vec();
-    wav.extend(16036_u32.to_le_bytes());
+    wav.extend((size + 36).to_le_bytes());
     wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
     wav.extend(8000_u32.to_le_bytes());
     wav.extend(16000_u32.to_le_bytes());
     wav.extend(b"\x02\0\x10\0data");
-    wav.extend(16000_u32.to_le_bytes());
-    for i in 0..8000 {
-        wav.extend(if i % 20 < 10 { 800_i16 } else { -800_i16 }.to_le_bytes());
+    wav.extend(size.to_le_bytes());
+    for &amp in amplitudes {
+        for i in 0..8000 {
+            wav.extend(if i % 20 < 10 { amp } else { -amp }.to_le_bytes());
+        }
     }
-    let wav = Arc::new(wav);
+    wav
+}
+
+async fn serve(listener: TcpListener, requests: Requests, deadlines: Deadlines) {
+    let wav = Arc::new(wav(&[800]));
     while let Ok((mut socket, _)) = listener.accept().await {
         let (wav, requests, deadlines) = (wav.clone(), requests.clone(), deadlines.clone());
         tokio::spawn(async move {
@@ -196,6 +212,7 @@ async fn serve(listener: TcpListener, requests: Requests, deadlines: Deadlines) 
             let code = match path.as_str() {
                 "/forbidden" => 403,
                 "/missing" => 404,
+                "/gone" => 410,
                 "/limited" => 429,
                 "/stall" => 0,
                 _ if deadlines
@@ -208,19 +225,102 @@ async fn serve(listener: TcpListener, requests: Requests, deadlines: Deadlines) 
                 }
                 _ => 200,
             };
-            requests.lock().unwrap().push((path, code));
+            requests.lock().unwrap().push((path.clone(), code));
             if code == 0 {
                 // Outlast the test startup deadline without relying on DNS or external HTTP.
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 return;
             }
-            let body = if code == 200 { wav.as_slice() } else { &[] };
+            let body = match (code, path.as_str()) {
+                (200, "/broken") => b"not an audio stream".as_slice(),
+                (200, _) => wav.as_slice(),
+                _ => &[],
+            };
             let header = format!("HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\n\r\n", body.len());
             if socket.write_all(header.as_bytes()).await.is_ok() {
                 let _ = socket.write_all(body).await;
             }
         });
     }
+}
+
+#[tokio::test]
+#[ignore = "requires installed Linux mpv"]
+async fn audio_levels_follow_real_pcm_across_pause_seek_and_replacement() {
+    let mut f = Fixture::new().await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    f.engine.app = AppEmitter::Capture(tx);
+    let file = f.root.join("levels.wav");
+    fs::write(&file, wav(&[256, 16384, 0, 0])).unwrap();
+    let first = f
+        .engine
+        .play(Target::File(file), &[], 0.2, "levels".into(), None)
+        .await
+        .unwrap();
+
+    async fn level(rx: &mut mpsc::UnboundedReceiver<PlayerEvent>, id: u64) -> f32 {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let PlayerEvent::AudioLevel { generation, db } = rx.recv().await.unwrap() {
+                    if generation == id {
+                        return db;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("no audio level from mpv")
+    }
+
+    assert!((level(&mut rx, first).await + 42.14).abs() < 0.1);
+    f.engine.pause().await.unwrap();
+    while rx.try_recv().is_ok() {}
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, PlayerEvent::AudioLevel { .. }));
+    }
+    f.engine.seek(1250).await.unwrap();
+    f.engine.resume().await.unwrap();
+    assert!((level(&mut rx, first).await + 6.02).abs() < 0.1);
+    f.engine.seek(2500).await.unwrap();
+    assert_eq!(level(&mut rx, first).await, -96.0);
+    f.metadata("quiet", "/quiet", Duration::ZERO);
+    let next = f.play("quiet").await.unwrap();
+    assert!((level(&mut rx, next).await + 32.25).abs() < 0.1);
+    f.engine.stop(None).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires installed Linux mpv"]
+async fn invalid_media_never_confirms_start_and_a_rejected_cached_url_is_renewed_once() {
+    let f = Fixture::new().await;
+    assert!(f.engine.check_ipc().await);
+    let file = f.root.join("invalid.wav");
+    fs::write(&file, b"not a wave").unwrap();
+    let failed = f
+        .engine
+        .play(Target::File(file), &[], 0.2, "bad-file".into(), None)
+        .await;
+    assert!(failed.is_err());
+    assert!(f.engine.clock("bad-file").is_none());
+    f.metadata("broken", "/broken", Duration::ZERO);
+    let fresh = f.metadata("unused", "/fresh", Duration::ZERO);
+    fs::write(f.root.join("broken.checked"), fresh.to_string()).unwrap();
+    f.engine
+        .prefetch_yt_dlp("broken", None, None)
+        .await
+        .unwrap();
+    f.wait_until_cached("broken").await;
+    f.play("broken").await.unwrap();
+    f.play("broken").await.unwrap();
+    assert_eq!(f.calls("broken"), [0, 1]);
+    assert_eq!(f.hits("/broken"), [200]);
+    assert_eq!(f.hits("/fresh"), [200, 200]);
+    f.metadata("forbidden", "/forbidden", Duration::ZERO);
+    assert!(f.play("forbidden").await.unwrap_err().contains("403"));
+    assert_eq!(f.calls("forbidden"), [0, 1]);
+    assert!(f.engine.yt_dlp_cache.get("forbidden").is_none());
+    f.engine.shutdown().await;
 }
 
 #[tokio::test]
@@ -526,7 +626,9 @@ async fn late_delivery_of_an_older_selection_cannot_replace_the_latest_mpv_load(
 #[ignore = "requires installed Linux mpv"]
 async fn local_http_recovery_and_timeouts_remain_bounded() {
     let f = Fixture::new().await;
-    for (vid, status, initial_hits) in [("forbidden", 403, 2), ("missing", 404, 1)] {
+    for (vid, status, initial_hits) in
+        [("forbidden", 403, 1), ("missing", 404, 1), ("gone", 410, 1)]
+    {
         let initial_path = format!("/{vid}");
         let fresh_path = format!("/{vid}-fresh");
         f.metadata(vid, &initial_path, Duration::ZERO);
@@ -560,13 +662,64 @@ async fn local_http_recovery_and_timeouts_remain_bounded() {
     assert_eq!(f.hits("/dns"), [200]);
 
     assert!(f.play("timeout").await.unwrap_err().contains("too long"));
-    assert_eq!(f.calls("timeout"), [0, 0, 0]);
+    assert_eq!(f.calls("timeout"), [0, 0]);
     assert!(f.engine.yt_dlp_cache.get("timeout").is_none());
 
     f.metadata("stall", "/stall", Duration::ZERO);
     assert!(f.play("stall").await.unwrap_err().contains("too long"));
     assert_eq!(f.calls("stall"), [0]);
     assert!((1..=2).contains(&f.hits("/stall").len()));
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires installed Linux mpv"]
+async fn local_http_throttling_stops_speculative_retries_without_poisoning_playback() {
+    let f = Fixture::new().await;
+    let prefetch = |vid| f.engine.prefetch_yt_dlp(vid, None, None);
+    assert!(f.play("throttled").await.unwrap_err().contains("HTTP 429"));
+    assert!(f.engine.yt_dlp_cache.get("throttled").is_none());
+    assert_eq!(
+        prefetch("throttled").await.unwrap(),
+        PrefetchDisposition::Unavailable
+    );
+    assert_eq!(f.calls("throttled"), [0]);
+
+    f.metadata("working", "/working", Duration::ZERO);
+    assert_eq!(
+        prefetch("working").await.unwrap(),
+        PrefetchDisposition::Started
+    );
+    f.wait_until_cached("working").await;
+    f.play("working").await.unwrap();
+    assert_eq!(f.calls("working"), [0]);
+    assert_eq!(f.hits("/working"), [200]);
+
+    f.metadata("throttled", "/restored", Duration::ZERO);
+    f.play("throttled").await.unwrap();
+    assert_eq!(f.calls("throttled"), [0, 0]);
+    assert_eq!(f.hits("/restored"), [200]);
+    assert_eq!(
+        prefetch("throttled").await.unwrap(),
+        PrefetchDisposition::Cached
+    );
+    f.engine.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires installed Linux mpv"]
+async fn local_http_terminal_extractor_errors_and_exhausted_format_fallback_are_distinct() {
+    let f = Fixture::new().await;
+    for (vid, reason, calls) in [
+        ("challenge", "human verification", 1),
+        ("private", "account", 1),
+        ("noaudio", "No supported audio format", 2),
+    ] {
+        assert!(f.play(vid).await.unwrap_err().contains(reason));
+        assert_eq!(f.calls(vid), vec![0; calls]);
+        assert!(f.engine.yt_dlp_cache.get(vid).is_none());
+    }
+    assert!(f.requests.lock().unwrap().is_empty());
     f.engine.shutdown().await;
 }
 

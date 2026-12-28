@@ -58,7 +58,7 @@ impl DiscordClient {
                 .await
                 .map_err(|error| error.to_string())?;
             match op {
-                1 => return serde_json::from_slice(&body).map_err(|error| error.to_string()),
+                1 | 4 => return serde_json::from_slice(&body).map_err(|error| error.to_string()),
                 2 => return Err("Discord closed its IPC connection.".into()),
                 3 => Self::write_frame(stream, 4, &body).await?,
                 _ => return Err("Discord returned an unexpected IPC frame.".into()),
@@ -66,26 +66,36 @@ impl DiscordClient {
         }
     }
 
-    pub async fn connect(&mut self, client_id: &str) -> Result<(), Error> {
+    pub async fn connect(&mut self, client_id: &str, paths: Vec<PathBuf>) -> Result<(), Error> {
         let mut opened = false;
-        for path in socket_candidates() {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        for path in paths {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
             #[cfg(unix)]
-            let stream = UnixStream::connect(&path).await;
+            let Ok(stream) = tokio::time::timeout_at(deadline, UnixStream::connect(&path)).await
+            else {
+                return Err("Discord socket timed out".into());
+            };
             #[cfg(windows)]
             let stream = ClientOptions::new().open(&path);
             let Ok(mut stream) = stream else { continue };
             opened = true;
-            let response = tokio::time::timeout(Duration::from_secs(2), async {
-                Self::write_frame(
-                    &mut stream,
-                    0,
-                    json!({ "v": 1, "client_id": client_id })
-                        .to_string()
-                        .as_bytes(),
-                )
-                .await?;
-                Self::read_message(&mut stream).await
-            })
+            let response = tokio::time::timeout_at(
+                deadline.min(tokio::time::Instant::now() + Duration::from_secs(2)),
+                async {
+                    Self::write_frame(
+                        &mut stream,
+                        0,
+                        json!({ "v": 1, "client_id": client_id })
+                            .to_string()
+                            .as_bytes(),
+                    )
+                    .await?;
+                    Self::read_message(&mut stream).await
+                },
+            )
             .await;
             if let Ok(Ok(response)) = response {
                 if response["cmd"] == "DISPATCH" && response["evt"] == "READY" {
@@ -103,16 +113,31 @@ impl DiscordClient {
     }
 
     pub async fn update_activity(&mut self, activity: &Value) -> Result<(), Error> {
+        self.request(
+            1,
+            json!({
+                "cmd": "SET_ACTIVITY",
+                "args": { "pid": std::process::id(), "activity": activity }
+            }),
+        )
+        .await
+    }
+
+    pub async fn ping(&mut self) -> Result<(), Error> {
+        let result = self.request(3, json!({})).await;
+        if result.is_err() {
+            self.connection = None;
+        }
+        result
+    }
+
+    async fn request(&mut self, op: u32, mut body: Value) -> Result<(), Error> {
         let stream = self.connection.as_mut().ok_or("Discord is disconnected.")?;
         let nonce = uuid::Uuid::new_v4().to_string();
-        let body = json!({
-            "cmd": "SET_ACTIVITY",
-            "nonce": nonce,
-            "args": { "pid": std::process::id(), "activity": activity }
-        })
-        .to_string();
+        body["nonce"] = json!(nonce);
+        let body = body.to_string();
         let response = tokio::time::timeout(Duration::from_secs(2), async {
-            Self::write_frame(&mut **stream, 1, body.as_bytes()).await?;
+            Self::write_frame(&mut **stream, op, body.as_bytes()).await?;
             loop {
                 let message = Self::read_message(&mut **stream).await?;
                 if message["nonce"] == nonce {
@@ -135,7 +160,7 @@ impl DiscordClient {
             }
             Err(_) => {
                 self.connection = None;
-                Err("Discord did not acknowledge the activity.".into())
+                Err("Discord did not acknowledge the request.".into())
             }
         }
     }
@@ -152,7 +177,7 @@ impl DiscordClient {
     }
 }
 
-fn socket_candidates() -> Vec<PathBuf> {
+pub(super) fn socket_candidates() -> Vec<PathBuf> {
     #[cfg(windows)]
     return (0..10)
         .map(|id| PathBuf::from(format!(r"\\?\pipe\discord-ipc-{id}")))
@@ -174,8 +199,16 @@ fn socket_candidates() -> Vec<PathBuf> {
             dirs.push(fallback);
         }
         #[cfg(target_os = "linux")]
-        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-            dirs.push(PathBuf::from(runtime).join("app/com.discordapp.Discord"));
+        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+            let root = PathBuf::from(runtime);
+            for subdir in [
+                "app/com.discordapp.Discord",
+                "app/com.discordapp.DiscordCanary",
+                "app/dev.vencord.Vesktop",
+                "snap.discord",
+            ] {
+                dirs.push(root.join(subdir));
+            }
         }
         dirs.into_iter()
             .flat_map(|dir| (0..10).map(move |id| dir.join(format!("discord-ipc-{id}"))))

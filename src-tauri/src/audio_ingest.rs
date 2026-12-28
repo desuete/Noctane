@@ -18,8 +18,8 @@ use rusqlite::{params, OptionalExtension};
 
 use crate::audio_cache::{
     build_final_path_variant, can_enter_persistent_ingest_pipeline, create_partial_path,
-    get_entry_variant, get_playable_variant, now_unix, record_entry_variant, AudioCachePaths, AudioCacheState,
-    NewAudioCacheEntry,
+    get_entry_variant, get_playable_variant, now_unix, record_entry_variant, AudioCachePaths,
+    AudioCacheState, NewAudioCacheEntry,
 };
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -66,7 +66,13 @@ impl IngestKey {
 
 impl fmt::Display for IngestKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.provider, self.provider_track_id, self.quality_key())
+        write!(
+            f,
+            "{}:{}:{}",
+            self.provider,
+            self.provider_track_id,
+            self.quality_key()
+        )
     }
 }
 
@@ -593,10 +599,22 @@ impl<F: AudioFetcher> AudioIngestManager<F> {
                     "best_available" => Some(AudioQuality::BestAvailable),
                     "data_saver" => Some(AudioQuality::DataSaver),
                     "legacy" => None,
-                    _ => return Err(AppError::Provider("Unknown persisted ingest quality".into())),
+                    _ => {
+                        return Err(AppError::Provider(
+                            "Unknown persisted ingest quality".into(),
+                        ))
+                    }
                 };
                 // Complete only when the exact variant already exists and is playable.
-                if get_playable_variant(&db, &paths, &provider, &provider_track_id, key.quality_key())?.is_some() {
+                if get_playable_variant(
+                    &db,
+                    &paths,
+                    &provider,
+                    &provider_track_id,
+                    key.quality_key(),
+                )?
+                .is_some()
+                {
                     let _ = persist_job_state(
                         &db,
                         &key,
@@ -663,7 +681,15 @@ impl<F: AudioFetcher> AudioIngestManager<F> {
         let max_retries = inner.max_retries;
 
         // If a valid Ready entry already exists, dedupe (no duplicate cache entries/jobs).
-        if get_playable_variant(&db, &paths, &key.provider, &key.provider_track_id, key.quality_key())?.is_some() {
+        if get_playable_variant(
+            &db,
+            &paths,
+            &key.provider,
+            &key.provider_track_id,
+            key.quality_key(),
+        )?
+        .is_some()
+        {
             let _ = persist_job_state(
                 &db,
                 &key,
@@ -1658,15 +1684,22 @@ impl<F: AudioFetcher> AudioIngestManager<F> {
             ));
         }
         let ext = ext_for_container(validated.container);
-        let final_path = build_final_path_variant(paths, &key.provider, &key.provider_track_id, ext, key.quality)
-            .map_err(|e| PromoteError::Permanent(sanitize_reason(&e.to_string())))?;
+        let final_path = build_final_path_variant(
+            paths,
+            &key.provider,
+            &key.provider_track_id,
+            ext,
+            key.quality,
+        )
+        .map_err(|e| PromoteError::Permanent(sanitize_reason(&e.to_string())))?;
 
         if cancel.is_cancelled() {
             return Err(PromoteError::CancelledLike("cancelled".into()));
         }
         // If a stale non-ready/mismatched blob exists at target, remove it first only with safe proof.
-        if let Some(existing) = get_entry_variant(db, &key.provider, &key.provider_track_id, key.quality_key())
-            .map_err(|e| PromoteError::Retryable(sanitize_reason(&e.to_string())))?
+        if let Some(existing) =
+            get_entry_variant(db, &key.provider, &key.provider_track_id, key.quality_key())
+                .map_err(|e| PromoteError::Retryable(sanitize_reason(&e.to_string())))?
         {
             if existing.state != AudioCacheState::Ready
                 || existing.file_size != validated.size as i64
@@ -1685,9 +1718,14 @@ impl<F: AudioFetcher> AudioIngestManager<F> {
         }
         if final_path.exists() {
             // Only remove if not currently a verified ready playable entry with same size.
-            let playable =
-                get_playable_variant(db, paths, &key.provider, &key.provider_track_id, key.quality_key())
-                    .map_err(|e| PromoteError::Retryable(sanitize_reason(&e.to_string())))?;
+            let playable = get_playable_variant(
+                db,
+                paths,
+                &key.provider,
+                &key.provider_track_id,
+                key.quality_key(),
+            )
+            .map_err(|e| PromoteError::Retryable(sanitize_reason(&e.to_string())))?;
             if playable.is_none() {
                 if !crate::audio_cache::delete_managed_blob_if_safe(
                     paths,
@@ -1760,9 +1798,15 @@ impl<F: AudioFetcher> AudioIngestManager<F> {
                 #[cfg(test)]
                 test_promote_hook(key, "after_record", cancel);
                 // Ensure no playable-ready row can exist without valid file; re-check and quarantine/remove on inconsistency.
-                let ok = get_playable_variant(db, paths, &key.provider, &key.provider_track_id, key.quality_key())
-                    .map_err(|e| PromoteError::Retryable(sanitize_reason(&e.to_string())))?
-                    .is_some();
+                let ok = get_playable_variant(
+                    db,
+                    paths,
+                    &key.provider,
+                    &key.provider_track_id,
+                    key.quality_key(),
+                )
+                .map_err(|e| PromoteError::Retryable(sanitize_reason(&e.to_string())))?
+                .is_some();
                 if !ok {
                     // DB write inconsistent with file state: remove blob if safely provable (non-playable).
                     let _ = crate::audio_cache::delete_managed_blob_if_safe(
@@ -1774,7 +1818,12 @@ impl<F: AudioFetcher> AudioIngestManager<F> {
                 }
                 if cancel.is_cancelled() {
                     // Defensive: cancellation raced with publication; avoid leaving a Ready entry.
-                    if let Ok(Some(row)) = get_entry_variant(db, &key.provider, &key.provider_track_id, key.quality_key()) {
+                    if let Ok(Some(row)) = get_entry_variant(
+                        db,
+                        &key.provider,
+                        &key.provider_track_id,
+                        key.quality_key(),
+                    ) {
                         if !row.pinned {
                             let _ = crate::audio_cache::remove_variant(
                                 db,
@@ -1921,7 +1970,11 @@ impl<F: AudioFetcher> AudioIngestManager<F> {
     }
 
     #[cfg(test)]
-    fn set_test_promote_hook(&self, key: IngestKey, h: Arc<dyn Fn(&str, &CancellationToken) + Send + Sync>) {
+    fn set_test_promote_hook(
+        &self,
+        key: IngestKey,
+        h: Arc<dyn Fn(&str, &CancellationToken) + Send + Sync>,
+    ) {
         *TEST_PROMOTE_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, h));
     }
 
@@ -1953,7 +2006,10 @@ static TEST_BLOCKING_OBSERVER: std::sync::Mutex<Option<Arc<std::sync::Mutex<Opti
     std::sync::Mutex::new(None);
 #[cfg(test)]
 static TEST_PROMOTE_HOOK: std::sync::Mutex<
-    Option<(IngestKey, Arc<dyn Fn(&str, &CancellationToken) + Send + Sync>)>,
+    Option<(
+        IngestKey,
+        Arc<dyn Fn(&str, &CancellationToken) + Send + Sync>,
+    )>,
 > = std::sync::Mutex::new(None);
 
 #[cfg(test)]
@@ -2720,7 +2776,10 @@ mod tests {
             outcomes: VecDeque::from([Ok(valid_wav_bytes())]),
             ..MockBehavior::default()
         }));
-        let saver_key = IngestKey { quality: saver.quality, ..IngestKey::new(provider, id) };
+        let saver_key = IngestKey {
+            quality: saver.quality,
+            ..IngestKey::new(provider, id)
+        };
         let m = mgr(paths.clone(), db.clone(), fetcher.clone(), 4, 1, 0);
         let lookup = |db: &Db, quality: AudioQuality| {
             get_playable_variant(db, &paths, provider, id, quality.cache_key()).unwrap()
@@ -2731,16 +2790,27 @@ mod tests {
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
         assert!(lookup(&db, AudioQuality::BestAvailable).is_some());
         assert!(lookup(&db, AudioQuality::DataSaver).is_none());
-        assert_eq!(m.submit(best.clone()).unwrap(), SubmitOutcome::DedupedExisting);
+        assert_eq!(
+            m.submit(best.clone()).unwrap(),
+            SubmitOutcome::DedupedExisting
+        );
 
-        fetcher.set_behavior(saver_key.clone(), MockBehavior {
-            outcomes: VecDeque::from([Err(IngestFetchError::Permanent("fixture failure".into()))]),
-            ..MockBehavior::default()
-        });
+        fetcher.set_behavior(
+            saver_key.clone(),
+            MockBehavior {
+                outcomes: VecDeque::from([Err(IngestFetchError::Permanent(
+                    "fixture failure".into(),
+                ))]),
+                ..MockBehavior::default()
+            },
+        );
         m.submit(saver.clone()).unwrap();
         m.drain_for_tests().await;
         assert!(lookup(&db, AudioQuality::DataSaver).is_none());
-        assert_eq!(db_job_status(&db, &saver_key).unwrap().unwrap().0, IngestJobStatus::Failed);
+        assert_eq!(
+            db_job_status(&db, &saver_key).unwrap().unwrap().0,
+            IngestJobStatus::Failed
+        );
         drop(m);
         drop(db);
 
@@ -2749,25 +2819,40 @@ mod tests {
         assert_eq!(m.submit(best).unwrap(), SubmitOutcome::DedupedExisting);
         let mut data_saver_bytes = valid_wav_bytes();
         *data_saver_bytes.last_mut().unwrap() = 175;
-        fetcher.set_behavior(saver_key, MockBehavior {
-            outcomes: VecDeque::from([Ok(data_saver_bytes.clone())]),
-            ..MockBehavior::default()
-        });
+        fetcher.set_behavior(
+            saver_key,
+            MockBehavior {
+                outcomes: VecDeque::from([Ok(data_saver_bytes.clone())]),
+                ..MockBehavior::default()
+            },
+        );
         m.submit(saver.clone()).unwrap();
         m.drain_for_tests().await;
         let best_entry = lookup(&db, AudioQuality::BestAvailable).unwrap();
         let saver_entry = lookup(&db, AudioQuality::DataSaver).unwrap();
         assert_ne!(best_entry.file_path, saver_entry.file_path);
-        assert_eq!(std::fs::read(&saver_entry.file_path).unwrap(), data_saver_bytes);
+        assert_eq!(
+            std::fs::read(&saver_entry.file_path).unwrap(),
+            data_saver_bytes
+        );
         assert_eq!(m.submit(saver).unwrap(), SubmitOutcome::DedupedExisting);
-        assert_eq!(crate::audio_cache::count_ready_cached_tracks(&db).unwrap(), 1);
-        assert_eq!(crate::audio_cache::total_cache_usage_bytes(&db).unwrap(), (best_entry.file_size + saver_entry.file_size) as u64);
+        assert_eq!(
+            crate::audio_cache::count_ready_cached_tracks(&db).unwrap(),
+            1
+        );
+        assert_eq!(
+            crate::audio_cache::total_cache_usage_bytes(&db).unwrap(),
+            (best_entry.file_size + saver_entry.file_size) as u64
+        );
 
         // A selected variant is evicted by its own row and file. Hold the other one in-use.
         let registry = crate::audio_cache::ActiveUseRegistry::new();
-        registry.register(&paths, Path::new(&saver_entry.file_path)).unwrap();
+        registry
+            .register(&paths, Path::new(&saver_entry.file_path))
+            .unwrap();
         crate::audio_cache::set_cache_limit_bytes(&db, saver_entry.file_size as u64).unwrap();
-        let result = crate::audio_cache::enforce_cache_limit_with_stats(&db, &paths, &registry).unwrap();
+        let result =
+            crate::audio_cache::enforce_cache_limit_with_stats(&db, &paths, &registry).unwrap();
         assert_eq!(result.entries_evicted, 1);
         assert!(lookup(&db, AudioQuality::BestAvailable).is_none());
         assert!(lookup(&db, AudioQuality::DataSaver).is_some());
@@ -3949,11 +4034,14 @@ mod tests {
             },
         );
         let m = mgr(paths.clone(), db.clone(), fetcher, 4, 1, 0);
-        m.set_test_promote_hook(IngestKey::new(crate::audio_cache::MOCK_INGEST_PROVIDER, "cp"), Arc::new(|stage, cancel| {
-            if stage == "after_promote" {
-                cancel.cancel();
-            }
-        }));
+        m.set_test_promote_hook(
+            IngestKey::new(crate::audio_cache::MOCK_INGEST_PROVIDER, "cp"),
+            Arc::new(|stage, cancel| {
+                if stage == "after_promote" {
+                    cancel.cancel();
+                }
+            }),
+        );
         m.submit(mock_req("cp", IngestPriority::PlayMiss)).unwrap();
         m.start_workers_tokio();
         tokio::time::timeout(Duration::from_secs(5), async {

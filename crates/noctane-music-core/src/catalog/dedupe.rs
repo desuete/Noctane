@@ -200,6 +200,8 @@ mod tests {
             license_url: None,
             isrc: None,
             musicbrainz_id: None,
+            genre: None,
+            bpm: None,
             playback: Playback { kind, reason: None },
         }
     }

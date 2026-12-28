@@ -1,3 +1,4 @@
+import type { PlaybackContext } from "@/playback/types";
 import type { Track } from "@/types/music";
 import { playLocalTracks } from "@/playback/sources";
 import { TrackRow } from "./TrackRow";
@@ -15,6 +16,7 @@ export function indexLabelFor(track: Track, position: number, numbering: Numberi
 
 interface Props {
   tracks: Track[];
+  context?: PlaybackContext;
   onRemove?: (track: Track) => void;
   columns: TrackColumns;
   numbering?: Numbering;
@@ -29,6 +31,7 @@ interface Props {
 /** Non-virtualized list for short lists (albums, artist pages, playlists). */
 export function TrackList({
   tracks,
+  context,
   onRemove,
   columns,
   numbering = "position",
@@ -53,7 +56,7 @@ export function TrackList({
             height={rowHeight}
             presentation={presentation}
             indexLabel={columns.index ? indexLabelFor(track, i, numbering, multiDisc) : undefined}
-            onPlay={track.filePath ? () => playSingle ? playLocalTracks([track], 0) : playLocalTracks(tracks, i) : undefined}
+            onPlay={track.filePath ? () => playSingle ? playLocalTracks([track], 0) : playLocalTracks(tracks, i, context) : undefined}
           />
         ))}
       </div>

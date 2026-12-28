@@ -4,7 +4,7 @@ use std::fmt;
 
 /// Error type returned by every Tauri command. Serialized as a plain,
 /// human-readable string so the frontend can show it directly.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum AppError {
     Database(String),
     Io(String),
